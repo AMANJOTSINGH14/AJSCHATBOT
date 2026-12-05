@@ -1,0 +1,124 @@
+// Provider-neutral types shared by the harness, tools, and every model adapter.
+// Real adapters (OpenAI, Anthropic) translate to/from these shapes in Milestone 3.
+
+/** A tool invocation proposed by a model. `args` is untrusted until validated. */
+export interface ToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/** What the harness sends back to the model after executing (or refusing) a tool call. */
+export interface ToolResult {
+  callId: string;
+  name: string;
+  ok: boolean;
+  output: string;
+}
+
+/**
+ * The provider's own representation of an assistant turn (e.g. Anthropic content
+ * blocks incl. thinking, or OpenAI output items incl. encrypted reasoning).
+ * Replayed unchanged when the SAME provider+model continues the conversation,
+ * so the history stays append-only. Other models use the neutral fields.
+ */
+export interface ProviderRaw {
+  provider: string;
+  modelId: string;
+  data: unknown;
+}
+
+export type Message =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string }
+  | { role: "assistant"; content: string; toolCalls: ToolCall[]; raw?: ProviderRaw }
+  | { role: "tool"; result: ToolResult };
+
+export interface ToolParam {
+  type: "string" | "integer";
+  description: string;
+}
+
+/** JSON-schema-style tool description given to the model. */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: {
+    type: "object";
+    properties: Record<string, ToolParam>;
+    required: string[];
+  };
+}
+
+export interface ModelRequest {
+  messages: Message[];
+  tools: ToolSpec[];
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface ModelResponse {
+  text: string;
+  toolCalls: ToolCall[];
+  usage: TokenUsage;
+  raw?: ProviderRaw;
+}
+
+export interface CallOptions {
+  signal?: AbortSignal;
+}
+
+/**
+ * The one interface every model provider implements (mock, OpenAI, Anthropic).
+ * The harness only ever talks to this.
+ */
+export interface ModelProvider {
+  /** Provider family, e.g. "mock", "openai", "anthropic". */
+  readonly provider: string;
+  /** Exact model ID sent to the provider, e.g. "mock-explore-v1". */
+  readonly modelId: string;
+  complete(request: ModelRequest, options?: CallOptions): Promise<ModelResponse>;
+  /** Optional remote token count. Goes through the same disclosure gate as completions. */
+  countTokens?(request: ModelRequest, options?: CallOptions): Promise<number>;
+}
+
+/**
+ * How the harness should react to a provider failure:
+ * - retryable:   transient (429, 5xx, network) — retried up to the run's limit, then paused
+ * - unavailable: the pinned model can't be used now (auth, permission, not found) — run is paused
+ * - refused:     the model declined the request — run is paused (retry or an approved switch)
+ * - fatal:       the request itself is wrong (400) — run fails
+ * - context_overflow: the request was too long for the model — the harness starts a
+ *                fresh context with a smaller handoff (at most twice), then fails
+ */
+export type ProviderErrorKind = "retryable" | "unavailable" | "refused" | "fatal" | "context_overflow" | "quota" | "auth";
+// Milestone 9:
+// - quota: a quota, plan allowance or spend limit ran out — the run is checkpointed and
+//          paused; NEVER retried on another connection (no automatic paid retry)
+// - auth:  credentials expired, were revoked, or consent is missing — pause and reconnect
+
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    readonly kind: ProviderErrorKind,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+  get retryable(): boolean {
+    return this.kind === "retryable";
+  }
+}
+
+/** USD per million tokens. */
+export interface Pricing {
+  inputPerMTok: number;
+  outputPerMTok: number;
+}
+
+export function estimateCostUsd(usage: TokenUsage, pricing: Pricing): number {
+  return (usage.inputTokens * pricing.inputPerMTok + usage.outputTokens * pricing.outputPerMTok) / 1_000_000;
+}

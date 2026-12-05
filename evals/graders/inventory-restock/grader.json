@@ -1,0 +1,1 @@
+{ "version": "1", "description": "restock() adds stock and rejects 0, negatives and non-integers; report() shows restocked totals and is unchanged otherwise." }

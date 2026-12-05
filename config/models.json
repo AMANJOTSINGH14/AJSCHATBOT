@@ -1,0 +1,208 @@
+{
+  "_readme": "Live models Handoff Lab can use. Edit prices/limits here; they drive cost estimates, budget checks and routing. Prices are USD per 1M tokens and are NOT fetched automatically: re-check the priceSource before relying on them. 'contextWindow' is the limit Handoff Lab enforces (it may be lower than the provider's maximum on purpose, see 'contextNote'). 'freeTier' marks models whose provider documents a free inference tier (source + date); whether YOUR account is on it is a separate question (see docs/PROVIDERS.md). 'developer'/'host' are shown in the UI.",
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "provider": "anthropic",
+      "label": "Claude Opus 5.5",
+      "contextWindow": 1000000,
+      "maxOutputTokens": 16000,
+      "pricing": {
+        "inputPerMTok": 4,
+        "outputPerMTok": 20
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {
+        "effort": "high"
+      },
+      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)"
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "label": "Claude Sonnet 5.5",
+      "contextWindow": 1000000,
+      "maxOutputTokens": 16000,
+      "pricing": {
+        "inputPerMTok": 2,
+        "outputPerMTok": 10
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)"
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "label": "Claude Haiku 5.5",
+      "contextWindow": 100000,
+      "contextNote": "Capped at 100K: the listed price applies to prompts up to 100K tokens ($0.50/$2.50 beyond).",
+      "maxOutputTokens": 16000,
+      "pricing": {
+        "inputPerMTok": 0.1,
+        "outputPerMTok": 0.5
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)"
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "provider": "openai",
+      "label": "GPT-6.2 Astra",
+      "contextWindow": 272000,
+      "contextNote": "Capped at 272K so the short-context price applies; the provider maximum was not verified.",
+      "maxOutputTokens": 16000,
+      "pricing": {
+        "inputPerMTok": 8,
+        "outputPerMTok": 40
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04"
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "provider": "openai",
+      "label": "GPT-6.2 Sol",
+      "contextWindow": 272000,
+      "contextNote": "Capped at 272K so the short-context price applies; the provider maximum was not verified.",
+      "maxOutputTokens": 16000,
+      "pricing": {
+        "inputPerMTok": 2,
+        "outputPerMTok": 10
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04"
+    },
+    {
+      "id": "gpt-5.4-mini",
+      "provider": "openai",
+      "label": "GPT-5.4 mini",
+      "contextWindow": 272000,
+      "contextNote": "Capped at 272K so the short-context price applies; the provider maximum was not verified.",
+      "maxOutputTokens": 16000,
+      "pricing": {
+        "inputPerMTok": 0.75,
+        "outputPerMTok": 4.5
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "developers.openai.com/api/docs/pricing (standard), fetched 2026-12-04"
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "provider": "gemini",
+      "label": "Gemini 3.5 Flash-Lite",
+      "developer": "Google",
+      "host": "Google",
+      "contextWindow": 1048576,
+      "maxOutputTokens": 8192,
+      "pricing": {
+        "inputPerMTok": 0.3,
+        "outputPerMTok": 2.5
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "Gemini API model page, paid tier standard (checked 2026-12-05)",
+      "freeTier": {
+        "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite (free tier: \"Free of charge\"; function calling supported)",
+        "checked": "2026-12-05",
+        "note": "Free-tier request limits are per project and not published in the docs; see https://aistudio.google.com/rate-limit. Free-tier data may be used to improve Google products."
+      }
+    },
+    {
+      "id": "gemini-3.6-flash",
+      "provider": "gemini",
+      "label": "Gemini 3.6 Flash",
+      "developer": "Google",
+      "host": "Google",
+      "contextWindow": 1048576,
+      "maxOutputTokens": 8192,
+      "pricing": {
+        "inputPerMTok": 0.75,
+        "outputPerMTok": 3.75
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "Gemini API model page, paid tier standard through 2026-12-31 ($1.50/$7.50 from 2027-01-01) (checked 2026-12-05)",
+      "freeTier": {
+        "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash (free tier: \"Free of charge\"; function calling supported)",
+        "checked": "2026-12-05",
+        "note": "Free-tier request limits are per project and not published in the docs."
+      }
+    },
+    {
+      "id": "openai/gpt-oss-120b",
+      "provider": "groq",
+      "label": "gpt-oss-120b (OpenAI) on Groq",
+      "developer": "OpenAI",
+      "host": "Groq",
+      "contextWindow": 131072,
+      "maxOutputTokens": 8192,
+      "pricing": {
+        "inputPerMTok": 0.33,
+        "outputPerMTok": 0.71
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "Groq models page, Developer plan (checked 2026-12-05)",
+      "freeTier": {
+        "source": "https://console.groq.com/docs/rate-limits (Free plan limits listed for openai/gpt-oss-120b; tool use per https://console.groq.com/docs/tool-use)",
+        "checked": "2026-12-05",
+        "note": "Groq's docs show inconsistent Free-plan numbers (30 RPM / 1K RPD / 8K TPM / 200K TPD in the table); your real limits: https://console.groq.com/settings/limits."
+      }
+    },
+    {
+      "id": "openai/gpt-oss-20b",
+      "provider": "groq",
+      "label": "gpt-oss-20b (OpenAI) on Groq",
+      "developer": "OpenAI",
+      "host": "Groq",
+      "contextWindow": 131072,
+      "maxOutputTokens": 8192,
+      "pricing": {
+        "inputPerMTok": 0.17,
+        "outputPerMTok": 0.36
+      },
+      "capabilities": {
+        "tools": true,
+        "reasoning": true
+      },
+      "options": {},
+      "priceSource": "Groq models page, Developer plan (checked 2026-12-05)",
+      "freeTier": {
+        "source": "https://console.groq.com/docs/rate-limits (Free plan limits listed for openai/gpt-oss-20b)",
+        "checked": "2026-12-05"
+      }
+    }
+  ]
+}

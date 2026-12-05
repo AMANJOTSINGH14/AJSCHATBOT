@@ -1,0 +1,29 @@
+{
+  "note": "Synthetic benchmark tasks. Each grader lives in evals/graders/<id>/ (outside every agent-writable workspace) and is copied next to a scratch copy of the agent's final workspace, mounted read-only, only at grading time. Bump a grader's version when you change it: results from different versions are not comparable.",
+  "tasks": [
+    {
+      "id": "fix-calculator",
+      "fixture": "buggy-calculator",
+      "task": "Fix the bug that makes the failing test in this project fail.",
+      "mocks": ["mock-fix-tests-v1", "mock-explore-v1"]
+    },
+    {
+      "id": "payment-duplicate",
+      "fixture": "payment-alerts",
+      "task": "Fix the duplicate payment alert. Do not edit legacy/.",
+      "mocks": ["mock-payment-careful-v1", "mock-payment-careless-v1"]
+    },
+    {
+      "id": "inventory-restock",
+      "fixture": "inventory-service",
+      "task": "Add a restock(inventory, name, quantity) function in src/inventory.js that increases stock and throws on non-positive quantities, and update report() in src/report.js to append ' (restocked N)' for restocked items. Keep existing behaviour unchanged.",
+      "mocks": ["mock-team-v1"]
+    },
+    {
+      "id": "explore-notes",
+      "fixture": "hello-service",
+      "task": "Look around this project and write NOTES.md summarising what you find.",
+      "mocks": ["mock-explore-v1"]
+    }
+  ]
+}

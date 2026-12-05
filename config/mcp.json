@@ -1,0 +1,13 @@
+{
+  "note": "Optional, read-only MCP servers. A run uses them only when you tick 'Allow the read-only docs server (MCP)'. Only tools that the server declares read-only AND that are listed in allowedTools are offered to the model.",
+  "servers": [
+    {
+      "name": "docs",
+      "description": "Local reference documents (docs/reference): search and read, nothing else.",
+      "command": "node",
+      "args": ["src/mcp/docs-server.mjs", "--root", "docs/reference"],
+      "readOnly": true,
+      "allowedTools": ["search_docs", "read_doc"]
+    }
+  ]
+}

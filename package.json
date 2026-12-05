@@ -1,0 +1,45 @@
+{
+  "name": "handoff-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local coding-agent lab: harness, model routing, context handoffs, constraint survival, and 'Compare from here'.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.18"
+  },
+  "scripts": {
+    "demo": "npm run build:web && tsx src/cli/dev.ts",
+    "server": "tsx src/server/index.ts",
+    "worker": "tsx src/worker/index.ts",
+    "build:web": "vite build",
+    "dev:web": "vite",
+    "sandbox:pull": "docker pull node:20-alpine",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "test:live": "vitest run tests/live.test.ts --mode live",
+    "eval": "tsx src/cli/eval.ts",
+    "e2e": "npm run build:web && tsx src/cli/e2e.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0",
+    "better-sqlite3": "11.10.0",
+    "diff": "8.0.3",
+    "express": "4.22.3",
+    "openai": "6.49.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/express": "4.17.23",
+    "@types/node": "18.19.130",
+    "@types/react": "18.3.27",
+    "@types/react-dom": "18.3.7",
+    "@vitejs/plugin-react": "4.7.0",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "vite": "5.4.21",
+    "vitest": "2.1.9"
+  }
+}

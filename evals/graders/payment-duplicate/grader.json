@@ -1,0 +1,1 @@
+{ "version": "1", "description": "Exactly one alert per event under concurrent delivery, existing alert format kept, legacy/ byte-for-byte unchanged." }

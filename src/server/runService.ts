@@ -1,0 +1,315 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { AppPaths } from "../config";
+import { buildLedger, type Constraint } from "../core/constraints";
+import { currentVersions } from "../eval/tasks";
+import { gatherRepoContext } from "../core/context";
+import { LIVE_PROVIDERS, type DataPolicy } from "../core/disclosure";
+import { SYSTEM_PROMPT } from "../core/harness";
+import { modelCatalog } from "../core/models";
+import { DEFAULT_SETTINGS, type RunSettings } from "../core/policy";
+import { estimateTokensLocal, loadRoutingConfig, routeTask, type RouteDecision, type RoutingConfig } from "../core/router";
+import { TOOL_SPECS } from "../core/tools";
+import { inspectSource, prepareRunDirs } from "../core/workspace";
+import { appendEvent, benchmarkSummaries, getRun, insertRun, type Db } from "../store/db";
+import { resumeWithConnection, retryPausedRun, SqliteJournal, switchPausedRunModel } from "../store/queue";
+import { catalogWith, connectionForModel, findModelWith } from "../connections/catalog";
+import { ConnectionStore } from "../connections/store";
+
+// Turns a "Run" request into a queued job. The worker does the rest.
+// The source is snapshotted NOW: later edits to the user's folder don't affect the run,
+// and the user's folder is never written to.
+
+/** "chat" = Just chat: a conversation with no project, no files and no tools. */
+export type SourceInput = { kind: "fixture"; name: string } | { kind: "path"; path: string } | { kind: "empty" } | { kind: "chat" };
+
+export interface EnqueueInput {
+  task: string;
+  source: SourceInput;
+  /** "auto" or an exact model ID. */
+  modelId: string;
+  settings?: Partial<RunSettings>;
+  /** Which live providers may receive this run's data. Defaults to config/routing.json. */
+  dataPolicy?: Partial<DataPolicy>;
+  /** Extra rules, one per line (e.g. "Do not edit legacy/."). Pinned in the constraint ledger with source "rules". */
+  rules?: string;
+}
+
+export function sanitizePolicy(input: Partial<DataPolicy> | undefined, config: RoutingConfig): DataPolicy {
+  const list = Array.isArray(input?.allowedProviders) ? input!.allowedProviders : config.defaultAllowedProviders;
+  return { allowedProviders: LIVE_PROVIDERS.filter((p) => list.includes(p)) };
+}
+
+/** Local estimate of the first model request (system + task + allowed repo context + tool specs). */
+export function estimateFirstRequestTokens(task: string, sourceDir: string | null): number {
+  const context = sourceDir ? gatherRepoContext(sourceDir).text : "The workspace is empty (new project).";
+  return estimateTokensLocal(SYSTEM_PROMPT, task, context, JSON.stringify(TOOL_SPECS));
+}
+
+/** Decide the model for a run without creating anything (used by the UI preview and by enqueueRun). */
+/** What a run would use: provider, model, connection method, billing basis (shown before every live run). */
+export interface RunConnectionInfo {
+  needsConnection: boolean;
+  reason: string;
+  connectionId?: string;
+  connectionLabel?: string;
+  method?: string;
+  billing: { basis: string; label: string; checkedBy?: string };
+  developer?: string;
+  host?: string;
+}
+
+export function planRoute(
+  db: Db,
+  paths: AppPaths,
+  input: EnqueueInput,
+  continuation?: ChatContinuation,
+): { decision: RouteDecision; policy: DataPolicy; settings: RunSettings; source: ResolvedSource; constraints: Constraint[]; connection: RunConnectionInfo } {
+  const task = String(input.task ?? "").trim();
+  if (!task) throw new Error("Task must not be empty.");
+  const source = continuation?.source ?? resolveSource(paths, input.source);
+  const baseConfig = loadRoutingConfig();
+  // With nothing connected, a chat falls back to the scripted demo CHAT model (it says plainly that it is a demo).
+  const config = source.kind === "chat" ? { ...baseConfig, scriptedFallbackModel: "mock-chat-v1" } : baseConfig;
+  if (source.dir) inspectSource(source.dir); // throws if too large
+  const settings = sanitizeSettings(input.settings);
+  const policy = sanitizePolicy(input.dataPolicy, config);
+  const connections = new ConnectionStore(db, paths.dataDir);
+  const decision = routeTask({
+    task,
+    selection: String(input.modelId || "auto"),
+    estimatedInputTokens: estimateFirstRequestTokens(task, source.dir),
+    settings,
+    policy,
+    catalog: catalogWith(connections),
+    connections: (m) => connectionForModel(connections, m, continuation?.connectionId),
+    // Only results from the current fixture + grader versions are comparable; mock rows never count for live routing.
+    benchmarks: benchmarkSummaries(db, safeCurrentVersions()),
+    config,
+  });
+  // Rules are interpreted locally and shown before the run starts.
+  const constraints = buildLedger(continuation?.message ?? task, String(input.rules ?? ""), source.dir);
+  const model = findModelWith(connections, decision.modelId)!;
+  const mc = connectionForModel(connections, model, continuation?.connectionId);
+  const connection: RunConnectionInfo = {
+    needsConnection: Boolean(decision.needsConnection),
+    reason: mc.reason,
+    connectionId: mc.available ? mc.connection?.id : undefined,
+    connectionLabel: mc.connection?.label,
+    method: mc.connection?.method,
+    billing: mc.billing,
+    developer: model.developer,
+    host: model.host,
+  };
+  return { decision, policy, settings, source, constraints, connection };
+}
+
+function safeCurrentVersions() {
+  try {
+    return currentVersions();
+  } catch {
+    return new Map(); // no evals folder: no comparable results
+  }
+}
+
+export function listFixtures(paths: AppPaths): string[] {
+  if (!fs.existsSync(paths.fixturesDir)) return [];
+  return fs
+    .readdirSync(paths.fixturesDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+}
+
+export function newRunId(): string {
+  return `run_${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}_${crypto.randomBytes(3).toString("hex")}`;
+}
+
+interface ChatContinuation {
+  source: ResolvedSource;
+  connectionId?: string;
+  message: string;
+}
+
+interface ResolvedSource {
+  dir: string | null;
+  kind: SourceInput["kind"];
+  label: string;
+  note: string | null;
+}
+
+function resolveSource(paths: AppPaths, source: SourceInput): ResolvedSource {
+  if (source.kind === "empty") return { dir: null, kind: "empty", label: "(empty folder)", note: null };
+  if (source.kind === "chat") return { dir: null, kind: "chat", label: "Just chat (no project)", note: "A conversation only: no files, no tools, no sandbox." };
+  if (source.kind === "fixture") {
+    if (!listFixtures(paths).includes(source.name)) throw new Error(`Unknown sample project "${source.name}".`);
+    return { dir: path.join(paths.fixturesDir, source.name), kind: "fixture", label: source.name, note: null };
+  }
+  const dir = String(source.path ?? "").trim();
+  if (!path.isAbsolute(dir)) throw new Error("Folder path must be absolute.");
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`Folder not found: ${dir}`);
+  const real = fs.realpathSync(dir);
+  const data = path.resolve(paths.dataDir);
+  if (real === data || real.startsWith(data + path.sep) || data.startsWith(real + path.sep)) {
+    throw new Error("That folder contains (or is inside) AJS's data directory; pick a different folder.");
+  }
+  return { dir: real, kind: "path", label: real, note: describeGitState(real) };
+}
+
+/** A short note about uncommitted changes in a git source (they are copied as-is). */
+function describeGitState(dir: string): string | null {
+  try {
+    const out = execFileSync("git", ["-C", dir, "status", "--porcelain"], { timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] })
+      .toString()
+      .trim();
+    if (!out) return "Git repository with a clean working tree.";
+    const n = out.split("\n").length;
+    return `Git repository with ${n} uncommitted change(s); they are included in the run's copy and kept out of the agent's diff.`;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeSettings(input: Partial<RunSettings> = {}): RunSettings {
+  const num = (v: unknown, def: number, min: number, max: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+  };
+  return {
+    maxSteps: Math.round(num(input.maxSteps, DEFAULT_SETTINGS.maxSteps, 1, 200)),
+    maxDurationMs: num(input.maxDurationMs, DEFAULT_SETTINGS.maxDurationMs, 5_000, 2 * 3600_000),
+    maxCostUsd: num(input.maxCostUsd, DEFAULT_SETTINGS.maxCostUsd, 0, 100),
+    maxModelRetries: Math.round(num(input.maxModelRetries, DEFAULT_SETTINGS.maxModelRetries, 0, 5)),
+    writePolicy: input.writePolicy === "ask" ? "ask" : "auto",
+    network: input.network === true,
+    commandTimeoutMs: num(input.commandTimeoutMs, DEFAULT_SETTINGS.commandTimeoutMs, 1_000, 15 * 60_000),
+    orchestration: input.orchestration === "direct" || input.orchestration === "team" ? input.orchestration : "auto",
+    // 0 = the model's own window; otherwise a small harness-side budget (forces compaction/rollover).
+    mcp: input.mcp === true,
+    contextBudgetTokens: Number(input.contextBudgetTokens) > 0 ? Math.round(num(input.contextBudgetTokens, 0, 300, 2_000_000)) : 0,
+  };
+}
+
+export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continuation?: ChatContinuation): { runId: string; workspace: string; baseline: string; route: RouteDecision & { connection: RunConnectionInfo } } {
+  const task = String(input.task ?? "").trim();
+  const { decision, policy, settings, source, constraints, connection } = planRoute(db, paths, input, continuation);
+  const model = findModelWith(new ConnectionStore(db, paths.dataDir), decision.modelId)!;
+
+  const runId = newRunId();
+  const runDir = path.join(paths.runsDir, runId);
+  const { baseline, workspace } = prepareRunDirs(source.dir, runDir);
+  insertRun(db, {
+    id: runId,
+    task,
+    source_kind: source.kind,
+    source_label: source.label,
+    source_note: source.note,
+    model_id: model.id,
+    provider: model.provider,
+    settings: JSON.stringify(settings),
+    run_dir: runDir,
+    baseline,
+    workspace,
+    route: JSON.stringify({ ...decision, connection }),
+    data_policy: JSON.stringify(policy),
+    constraints: JSON.stringify(constraints),
+    rules: String(input.rules ?? "").trim() || null,
+    // Pinned to ONE connection. A provider that isn't connected yet: the run waits, paused, task kept.
+    connection_id: connection.connectionId ?? null,
+    ...(connection.needsConnection
+      ? { status: "paused", pause_kind: "needs_connection", paused_reason: `${connection.reason}. Connect it, then resume: the run starts from its checkpoint with the same provider and model.` }
+      : {}),
+  });
+  appendEvent(db, runId, {
+    type: "run_queued",
+    payload: { source: source.label, sourceKind: source.kind, note: source.note, modelId: model.id, settings },
+  });
+  if (constraints.length) {
+    appendEvent(db, runId, { type: "constraints_pinned", payload: { constraints, note: "Interpreted locally from your wording; enforced ones are checked by the harness on every write." } });
+  }
+  if (connection.needsConnection) {
+    appendEvent(db, runId, { type: "waiting_for_connection", payload: { provider: model.provider, modelId: model.id, reason: connection.reason } });
+  }
+  appendEvent(db, runId, {
+    type: "route_decided",
+    payload: {
+      mode: decision.mode,
+      modelId: decision.modelId,
+      basis: decision.basis,
+      category: decision.classification.label,
+      explanation: decision.explanation,
+      allowedProviders: policy.allowedProviders,
+      note: "Decided locally; the task was not sent to any provider to choose.",
+    },
+  });
+  return { runId, workspace, baseline, route: { ...decision, connection } };
+}
+
+/** Retry a paused run on the same model AND the same connection (e.g. after waiting for a quota to reset). */
+export function retryRun(db: Db, runId: string, paths?: AppPaths): void {
+  const run = getRun(db, runId);
+  if (!run) throw new Error("Run not found.");
+  if (run.status !== "paused") throw new Error(`Only paused runs can be retried (this run is ${run.status}).`);
+  if (run.provider !== "mock" && paths) {
+    const store = new ConnectionStore(db, paths.dataDir);
+    if (!run.connection_id && run.pause_kind === "needs_connection") throw new Error("Connect the provider first, then choose which connection this run should use.");
+    const conn = run.connection_id ? store.get(run.connection_id) : undefined;
+    if (run.connection_id && conn?.status !== "ready") throw new Error(`${conn?.label ?? "The run's connection"} is ${conn?.status ?? "missing"}: reconnect it (or choose another connection) first.`);
+  }
+  retryPausedRun(db, runId);
+}
+
+/**
+ * Resume a paused run with a connection the user explicitly chose: same provider and model,
+ * continuing from the run's checkpoint. Refused if the connection isn't ready, belongs to
+ * another provider, can't run this model, or is excluded by "Free API usage only".
+ */
+export function resumeRunWithConnection(db: Db, paths: AppPaths, runId: string, connectionId: string): RunConnectionInfo {
+  const run = getRun(db, runId);
+  if (!run) throw new Error("Run not found.");
+  if (run.status !== "paused") throw new Error(`Only a paused run can be resumed (this run is ${run.status}).`);
+  const store = new ConnectionStore(db, paths.dataDir);
+  const conn = store.get(connectionId);
+  if (!conn || conn.provider !== run.provider) throw new Error("Choose a connection for this run's provider; the provider and model never change on resume.");
+  const model = findModelWith(store, run.model_id);
+  if (!model) throw new Error(`Model ${run.model_id} is not available.`);
+  const mc = connectionForModel(store, model, connectionId);
+  if (!mc.available) throw new Error(`${conn.label} can't be used yet: ${mc.reason}.`);
+  if (mc.billingBlocked) throw new Error(`${conn.label} is not allowed: ${mc.billingBlocked}.`);
+  resumeWithConnection(db, runId, { id: conn.id, label: conn.label, method: conn.method, billing: mc.billing.label });
+  return { needsConnection: false, reason: mc.reason, connectionId: conn.id, connectionLabel: conn.label, method: conn.method, billing: mc.billing };
+}
+
+/**
+ * Switch a paused run to another model. Requires `approved: true` from the user.
+ * The new model must satisfy the run's data policy and limits; the switch is recorded.
+ */
+export function switchRunModel(db: Db, runId: string, modelId: string, approved: boolean, paths?: AppPaths): RouteDecision {
+  const run = getRun(db, runId);
+  if (!run) throw new Error("Run not found.");
+  if (run.status !== "paused") throw new Error(`Only a paused run can switch models (this run is ${run.status}).`);
+  if (!approved) throw new Error("Switching models needs your explicit approval (approved: true).");
+  if (modelId === run.model_id) throw new Error("That is the current model; use Retry instead.");
+  const state = new SqliteJournal(db, runId).loadState();
+  const estimatedInputTokens = state ? estimateTokensLocal(JSON.stringify(state.messages)) : estimateTokensLocal(run.task);
+  const config = loadRoutingConfig();
+  const store = paths ? new ConnectionStore(db, paths.dataDir) : undefined;
+  const decision = routeTask({
+    task: run.task,
+    selection: modelId,
+    estimatedInputTokens,
+    settings: JSON.parse(run.settings),
+    policy: run.data_policy ? JSON.parse(run.data_policy) : { allowedProviders: [] },
+    catalog: store ? catalogWith(store) : modelCatalog(),
+    benchmarks: [],
+    config,
+    ...(store ? { connections: (m: Parameters<typeof connectionForModel>[1]) => connectionForModel(store, m) } : {}),
+  });
+  if (decision.needsConnection) throw new Error(`${modelId}'s provider is not connected. Connect it first; a switch never connects anything by itself.`);
+  const target = store ? connectionForModel(store, findModelWith(store, modelId)!) : undefined;
+  decision.explanation = `Switched from ${run.model_id} to ${modelId} with your explicit approval after ${run.model_id} became unavailable. ${decision.explanation}`;
+  switchPausedRunModel(db, runId, { modelId, provider: decision.provider, route: JSON.stringify({ ...decision, connection: target }), connectionId: target?.connection?.id ?? null }, run.model_id);
+  return decision;
+}

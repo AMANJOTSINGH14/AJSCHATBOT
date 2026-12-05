@@ -1,0 +1,513 @@
+import Database from "better-sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+import type { RunEvent } from "../core/harness";
+
+// SQLite persistence. Shared by the web server and the worker process (WAL mode).
+
+export type Db = Database.Database;
+
+export const SCHEMA_VERSION = 9;
+
+export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "step_limit", "time_limit", "budget_exceeded", "checks_failed"];
+
+export interface RunRow {
+  id: string;
+  task: string;
+  source_kind: "fixture" | "path" | "empty" | "chat";
+  source_label: string;
+  source_note: string | null;
+  model_id: string;
+  provider: string;
+  status: string;
+  settings: string; // JSON RunSettings
+  run_dir: string;
+  baseline: string;
+  workspace: string;
+  final_text: string | null;
+  error: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  steps: number;
+  attempts: number;
+  cancel_requested: number;
+  worker_id: string | null;
+  worker_pid: number | null;
+  heartbeat_at: number | null;
+  /** JSON RouteDecision: why this model was chosen. */
+  route: string | null;
+  /** JSON DataPolicy: which providers may receive this run's data. */
+  data_policy: string | null;
+  model_calls: number;
+  paused_reason: string | null;
+  /** JSON OrchestrationState: strategy, phase, roles, checks, verdict. */
+  orchestration: string | null;
+  /** JSON Constraint[]: the pinned constraint ledger (exact wording + source + interpretation). */
+  constraints: string | null;
+  /** The user's separate rules text, verbatim (source "rules" in the ledger). */
+  rules: string | null;
+  /** Comparison branches (Milestone 6): which run and checkpoint this continues from. */
+  parent_run_id: string | null;
+  checkpoint_id: string | null;
+  comparison_id: string | null;
+  branch_label: string | null;
+  handoff_kind: string | null;
+  /** Exactly what the branch received besides the common opening messages. */
+  handoff_text: string | null;
+  /** Fingerprint of the checks this run is graded by (same ⇒ same grader). */
+  grader_id: string | null;
+  /** Manifest hash of the workspace the branch started from. */
+  start_manifest: string | null;
+  /** The provider connection (key or account) this run is pinned to (Milestone 9). Null = legacy run (environment key). */
+  connection_id: string | null;
+  /** Why a paused run is paused: needs_connection | auth | quota | unavailable | refused (Milestone 9). */
+  pause_kind: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface EventRow {
+  id: number;
+  run_id: string;
+  seq: number;
+  type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export function openDb(file: string): Db {
+  if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new Database(file);
+  db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 5000");
+  db.pragma("foreign_keys = ON");
+  migrate(db);
+  return db;
+}
+
+function migrate(db: Db): void {
+  const version = db.pragma("user_version", { simple: true }) as number;
+  if (version >= SCHEMA_VERSION) return;
+  if (version < 2) migrateToV2(db, version);
+  if (version < 3) migrateToV3(db);
+  if (version < 4) migrateToV4(db);
+  if (version < 5) migrateToV5(db);
+  if (version < 6) migrateToV6(db);
+  if (version < 7) migrateToV7(db);
+  if (version < 8) migrateToV8(db);
+  if (version < 9) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS chat_turns (
+      run_id TEXT PRIMARY KEY REFERENCES runs(id),
+      previous_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+      root_id TEXT NOT NULL REFERENCES runs(id),
+      message TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS chat_turns_root ON chat_turns(root_id);`);
+    db.pragma("user_version = 9");
+  }).immediate();
+}
+
+/** Milestone 9: provider connections (no secrets here: those live in the encrypted secret store), app settings, run pinning. */
+function migrateToV8(db: Db): void {
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS connections (
+        id            TEXT PRIMARY KEY,
+        provider      TEXT NOT NULL,
+        method        TEXT NOT NULL,
+        label         TEXT NOT NULL,
+        status        TEXT NOT NULL,
+        status_detail TEXT,
+        account       TEXT,
+        scopes        TEXT,
+        project_id    TEXT,
+        billing       TEXT,
+        models        TEXT,
+        meta          TEXT,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      ALTER TABLE runs ADD COLUMN connection_id TEXT;
+      ALTER TABLE runs ADD COLUMN pause_kind TEXT;
+    `);
+    db.pragma("user_version = 8");
+  })();
+}
+
+/** Milestone 7: richer benchmark records (batch, repetition, kind, what is measured, inspectable detail). */
+function migrateToV7(db: Db): void {
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE benchmark_results ADD COLUMN batch_id TEXT;
+      ALTER TABLE benchmark_results ADD COLUMN repetition INTEGER NOT NULL DEFAULT 1;
+      -- task | context | constraint
+      ALTER TABLE benchmark_results ADD COLUMN eval_kind TEXT NOT NULL DEFAULT 'task';
+      -- model: measured behaviour of a model; harness: deterministic property of the harness (model-independent)
+      ALTER TABLE benchmark_results ADD COLUMN measures TEXT NOT NULL DEFAULT 'model';
+      ALTER TABLE benchmark_results ADD COLUMN detail TEXT;
+      CREATE TABLE IF NOT EXISTS eval_batches (
+        id          TEXT PRIMARY KEY,
+        created_at  TEXT NOT NULL,
+        finished_at TEXT,
+        status      TEXT NOT NULL,
+        spec        TEXT NOT NULL,
+        report_path TEXT
+      );
+    `);
+    db.pragma("user_version = 7");
+  })();
+}
+
+/** Milestone 6: checkpoints at tool boundaries, comparisons, branch runs. */
+function migrateToV6(db: Db): void {
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE runs ADD COLUMN parent_run_id TEXT;
+      ALTER TABLE runs ADD COLUMN checkpoint_id TEXT;
+      ALTER TABLE runs ADD COLUMN comparison_id TEXT;
+      ALTER TABLE runs ADD COLUMN branch_label TEXT;
+      ALTER TABLE runs ADD COLUMN handoff_kind TEXT;
+      ALTER TABLE runs ADD COLUMN handoff_text TEXT;
+      ALTER TABLE runs ADD COLUMN grader_id TEXT;
+      ALTER TABLE runs ADD COLUMN start_manifest TEXT;
+      -- Immutable snapshots at completed tool boundaries. Contents live in <run_dir>/objects.
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        id            TEXT PRIMARY KEY,
+        run_id        TEXT NOT NULL REFERENCES runs(id),
+        scope         TEXT NOT NULL,
+        step          INTEGER NOT NULL,
+        session       INTEGER NOT NULL,
+        label         TEXT NOT NULL,
+        file_count    INTEGER NOT NULL,
+        manifest_hash TEXT NOT NULL,
+        manifest      TEXT NOT NULL,
+        state         TEXT NOT NULL,
+        created_at    TEXT NOT NULL,
+        UNIQUE (run_id, scope, step)
+      );
+      CREATE TABLE IF NOT EXISTS comparisons (
+        id             TEXT PRIMARY KEY,
+        source_run_id  TEXT NOT NULL REFERENCES runs(id),
+        checkpoint_id  TEXT NOT NULL REFERENCES checkpoints(id),
+        mode           TEXT NOT NULL,
+        plan           TEXT NOT NULL,
+        confirmed_paid INTEGER NOT NULL DEFAULT 0,
+        created_at     TEXT NOT NULL
+      );
+    `);
+    db.pragma("user_version = 6");
+  })();
+}
+
+/** Milestone 5: pinned constraint ledger per run. */
+function migrateToV5(db: Db): void {
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE runs ADD COLUMN constraints TEXT;
+      ALTER TABLE runs ADD COLUMN rules TEXT;
+    `);
+    db.pragma("user_version = 5");
+  })();
+}
+
+/** Milestone 4: orchestration state per run, and per-role agent state (journal scopes). */
+function migrateToV4(db: Db): void {
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE runs ADD COLUMN orchestration TEXT;
+      CREATE TABLE IF NOT EXISTS agent_state (
+        run_id     TEXT NOT NULL REFERENCES runs(id),
+        scope      TEXT NOT NULL,
+        state      TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, scope)
+      );
+    `);
+    db.pragma("user_version = 4");
+  })();
+}
+
+function migrateToV2(db: Db, version: number): void {
+  db.transaction(() => {
+    // Milestone 1 demo tables had a different shape; keep them, renamed, rather than delete them.
+    const hasOldRuns = db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'`).get();
+    if (version < 2 && hasOldRuns) {
+      db.exec(`ALTER TABLE events RENAME TO legacy_m1_events; ALTER TABLE runs RENAME TO legacy_m1_runs;`);
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS runs (
+        id               TEXT PRIMARY KEY,
+        task             TEXT NOT NULL,
+        source_kind      TEXT NOT NULL,
+        source_label     TEXT NOT NULL,
+        source_note      TEXT,
+        model_id         TEXT NOT NULL,
+        provider         TEXT NOT NULL,
+        status           TEXT NOT NULL,
+        settings         TEXT NOT NULL,
+        run_dir          TEXT NOT NULL,
+        baseline         TEXT NOT NULL,
+        workspace        TEXT NOT NULL,
+        final_text       TEXT,
+        error            TEXT,
+        input_tokens     INTEGER NOT NULL DEFAULT 0,
+        output_tokens    INTEGER NOT NULL DEFAULT 0,
+        cost_usd         REAL NOT NULL DEFAULT 0,
+        steps            INTEGER NOT NULL DEFAULT 0,
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        worker_id        TEXT,
+        worker_pid       INTEGER,
+        heartbeat_at     INTEGER,
+        created_at       TEXT NOT NULL,
+        started_at       TEXT,
+        finished_at      TEXT
+      );
+      CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
+      CREATE TABLE IF NOT EXISTS events (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id     TEXT NOT NULL REFERENCES runs(id),
+        seq        INTEGER NOT NULL,
+        type       TEXT NOT NULL,
+        payload    TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (run_id, seq)
+      );
+      -- Durable harness state, rewritten after every completed action.
+      CREATE TABLE IF NOT EXISTS run_state (
+        run_id     TEXT PRIMARY KEY REFERENCES runs(id),
+        state      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      -- Tool-call journal: makes retried steps safe against duplicate edits.
+      CREATE TABLE IF NOT EXISTS tool_calls (
+        run_id  TEXT NOT NULL REFERENCES runs(id),
+        call_id TEXT NOT NULL,
+        status  TEXT NOT NULL,
+        intent  TEXT,
+        result  TEXT,
+        PRIMARY KEY (run_id, call_id)
+      );
+      CREATE TABLE IF NOT EXISTS approvals (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id     TEXT NOT NULL REFERENCES runs(id),
+        call_id    TEXT NOT NULL,
+        tool       TEXT NOT NULL,
+        args       TEXT NOT NULL,
+        reason     TEXT NOT NULL,
+        status     TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        UNIQUE (run_id, call_id)
+      );
+      CREATE TABLE IF NOT EXISTS workers (
+        id           TEXT PRIMARY KEY,
+        pid          INTEGER NOT NULL,
+        started_at   TEXT NOT NULL,
+        heartbeat_at INTEGER NOT NULL,
+        stopped      INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    db.pragma("user_version = 2");
+  })();
+}
+
+/** Milestone 3: routing explanation, data policy, call counts, pause reason, benchmark results. */
+function migrateToV3(db: Db): void {
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE runs ADD COLUMN route TEXT;
+      ALTER TABLE runs ADD COLUMN data_policy TEXT;
+      ALTER TABLE runs ADD COLUMN model_calls INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE runs ADD COLUMN paused_reason TEXT;
+      -- Filled by the optional benchmark (Milestone 7). Empty is a valid state.
+      CREATE TABLE IF NOT EXISTS benchmark_results (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        category        TEXT NOT NULL,
+        model_id        TEXT NOT NULL,
+        provider        TEXT NOT NULL,
+        is_mock         INTEGER NOT NULL,
+        task_id         TEXT NOT NULL,
+        fixture_version TEXT NOT NULL,
+        grader_version  TEXT NOT NULL,
+        passed          INTEGER NOT NULL,
+        latency_ms      INTEGER,
+        input_tokens    INTEGER,
+        output_tokens   INTEGER,
+        cost_usd        REAL,
+        created_at      TEXT NOT NULL
+      );
+    `);
+    db.pragma("user_version = 3");
+  })();
+}
+
+export function insertRun(
+  db: Db,
+  run: Pick<
+    RunRow,
+    "id" | "task" | "source_kind" | "source_label" | "source_note" | "model_id" | "provider" | "settings" | "run_dir" | "baseline" | "workspace" | "route" | "data_policy"
+  > &
+    Partial<
+      Pick<
+        RunRow,
+        "constraints" | "rules" | "parent_run_id" | "checkpoint_id" | "comparison_id" | "branch_label" | "handoff_kind" | "handoff_text" | "grader_id" | "start_manifest" | "connection_id" | "status" | "paused_reason" | "pause_kind"
+      >
+    >,
+): void {
+  db.prepare(
+    `INSERT INTO runs (id, task, source_kind, source_label, source_note, model_id, provider, status, settings,
+                       run_dir, baseline, workspace, route, data_policy, constraints, rules,
+                       parent_run_id, checkpoint_id, comparison_id, branch_label, handoff_kind, handoff_text, grader_id, start_manifest,
+                       connection_id, paused_reason, pause_kind, created_at)
+     VALUES (@id, @task, @source_kind, @source_label, @source_note, @model_id, @provider, @status, @settings,
+             @run_dir, @baseline, @workspace, @route, @data_policy, @constraints, @rules,
+             @parent_run_id, @checkpoint_id, @comparison_id, @branch_label, @handoff_kind, @handoff_text, @grader_id, @start_manifest,
+             @connection_id, @paused_reason, @pause_kind, @created_at)`,
+  ).run({
+    constraints: null,
+    rules: null,
+    parent_run_id: null,
+    checkpoint_id: null,
+    comparison_id: null,
+    branch_label: null,
+    handoff_kind: null,
+    handoff_text: null,
+    grader_id: null,
+    start_manifest: null,
+    connection_id: null,
+    paused_reason: null,
+    pause_kind: null,
+    status: "queued",
+    ...run,
+    created_at: new Date().toISOString(),
+  });
+}
+
+export function appendEvent(db: Db, runId: string, event: RunEvent): void {
+  // IMMEDIATE transaction: server and worker may both append for the same run.
+  db.transaction(() => {
+    const next = db.prepare(`SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM events WHERE run_id = ?`).get(runId) as { seq: number };
+    db.prepare(`INSERT INTO events (run_id, seq, type, payload, created_at) VALUES (?, ?, ?, ?, ?)`).run(
+      runId,
+      next.seq,
+      event.type,
+      JSON.stringify(event.payload),
+      new Date().toISOString(),
+    );
+  }).immediate();
+}
+
+export function getRun(db: Db, id: string): RunRow | undefined {
+  return db.prepare(`SELECT * FROM runs WHERE id = ?`).get(id) as RunRow | undefined;
+}
+
+export function listRuns(db: Db, limit = 50): RunRow[] {
+  return db.prepare(`SELECT * FROM runs ORDER BY created_at DESC LIMIT ?`).all(limit) as RunRow[];
+}
+
+export function listEvents(db: Db, runId: string, afterSeq = 0): EventRow[] {
+  const rows = db.prepare(`SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq`).all(runId, afterSeq) as Array<
+    Omit<EventRow, "payload"> & { payload: string }
+  >;
+  return rows.map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
+}
+
+export interface BenchmarkRow {
+  category: string;
+  model_id: string;
+  is_mock: number;
+  runs: number;
+  passes: number;
+}
+
+/**
+ * Per (category, model) aggregates for the router. Works on an empty table.
+ * Only task results that measure a MODEL count (not harness-only evals), and,
+ * when `current` is given, only results from the current fixture and grader
+ * versions (older versions are not comparable). Mock rows are returned flagged;
+ * the router never uses them for live routing.
+ */
+export function benchmarkSummaries(
+  db: Db,
+  current?: Map<string, { fixtureVersion: string; graderVersion: string }>,
+): Array<{ category: string; modelId: string; isMock: boolean; runs: number; passes: number }> {
+  const all = db
+    .prepare(`SELECT category, model_id, is_mock, task_id, fixture_version, grader_version, passed FROM benchmark_results WHERE eval_kind = 'task' AND measures = 'model'`)
+    .all() as Array<{ category: string; model_id: string; is_mock: number; task_id: string; fixture_version: string; grader_version: string; passed: number }>;
+  const groups = new Map<string, BenchmarkRow>();
+  for (const r of all) {
+    const v = current?.get(r.task_id);
+    if (current && (!v || v.fixtureVersion !== r.fixture_version || v.graderVersion !== r.grader_version)) continue;
+    const key = `${r.category} ${r.model_id} ${r.is_mock}`;
+    const g = groups.get(key) ?? { category: r.category, model_id: r.model_id, is_mock: r.is_mock, runs: 0, passes: 0 };
+    g.runs++;
+    g.passes += r.passed;
+    groups.set(key, g);
+  }
+  const rows = [...groups.values()];
+  return rows.map((r) => ({ category: r.category, modelId: r.model_id, isMock: r.is_mock === 1, runs: r.runs, passes: r.passes ?? 0 }));
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoints (Milestone 6)
+// ---------------------------------------------------------------------------
+
+export interface CheckpointRow {
+  id: string;
+  run_id: string;
+  scope: string;
+  step: number;
+  session: number;
+  label: string;
+  file_count: number;
+  manifest_hash: string;
+  manifest: string;
+  state: string;
+  created_at: string;
+}
+
+/** Insert once per (run, scope, step): a resumed run reaching the same boundary again doesn't duplicate it. */
+export function insertCheckpoint(db: Db, row: Omit<CheckpointRow, "created_at">): boolean {
+  const r = db
+    .prepare(
+      `INSERT OR IGNORE INTO checkpoints (id, run_id, scope, step, session, label, file_count, manifest_hash, manifest, state, created_at)
+       VALUES (@id, @run_id, @scope, @step, @session, @label, @file_count, @manifest_hash, @manifest, @state, @created_at)`,
+    )
+    .run({ ...row, created_at: new Date().toISOString() });
+  return r.changes > 0;
+}
+
+export function getCheckpoint(db: Db, id: string): CheckpointRow | undefined {
+  return db.prepare(`SELECT * FROM checkpoints WHERE id = ?`).get(id) as CheckpointRow | undefined;
+}
+
+export function listCheckpoints(db: Db, runId: string): Array<Omit<CheckpointRow, "manifest" | "state">> {
+  return db
+    .prepare(`SELECT id, run_id, scope, step, session, label, file_count, manifest_hash, created_at FROM checkpoints WHERE run_id = ? ORDER BY step`)
+    .all(runId) as Array<Omit<CheckpointRow, "manifest" | "state">>;
+}
+
+export interface ComparisonRow {
+  id: string;
+  source_run_id: string;
+  checkpoint_id: string;
+  mode: string;
+  plan: string;
+  confirmed_paid: number;
+  created_at: string;
+}
+
+export function getComparison(db: Db, id: string): ComparisonRow | undefined {
+  return db.prepare(`SELECT * FROM comparisons WHERE id = ?`).get(id) as ComparisonRow | undefined;
+}
+
+export function listComparisons(db: Db, limit = 50): ComparisonRow[] {
+  return db.prepare(`SELECT * FROM comparisons ORDER BY created_at DESC LIMIT ?`).all(limit) as ComparisonRow[];
+}
