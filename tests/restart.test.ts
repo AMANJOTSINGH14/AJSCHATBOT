@@ -6,7 +6,7 @@ import { appPaths, repoRoot } from "../src/config";
 import { SLOW_STEPS } from "../src/core/providers/mockScenarios";
 import { enqueueRun } from "../src/server/runService";
 import { getRun, listEvents, openDb } from "../src/store/db";
-import { rmrf, tmpDir, waitFor } from "./helpers";
+import { rmrf, tmpDir, waitFor, emptyProject } from "./helpers";
 
 // Acceptance: restarting the worker resumes safely.
 // The worker runs as a REAL separate process and is killed with SIGKILL
@@ -38,7 +38,7 @@ describe("worker crash recovery (separate process, SIGKILL)", () => {
   it("re-queues the orphaned run and finishes it without duplicate or lost edits", async () => {
     const { runId, workspace } = enqueueRun(db, appPaths(dataDir), {
       task: "Count to six",
-      source: { kind: "empty" },
+      source: emptyProject(),
       modelId: "mock-slow-v1",
     });
 

@@ -1,110 +1,325 @@
-# AJS
+# AJS (Runback): a coding agent that shows its work
 
-A local coding-agent lab.
+**AJS** is a coding-agent app. You chat with it, or give it a project, and it reads, edits and tests the code. It works on a copy of your project first, then puts the finished changes in your folder. Commands run in a Docker sandbox, it asks before risky steps, and it proves the result with checks it did not write itself.
 
-1. You pick a project (an empty folder, a sample, or your own repository), type a task, and choose **Auto** or a specific model.
-2. A background worker does the work in an isolated copy. Generated code runs only in a locked-down Docker container.
-3. You watch every step, approve risky actions, and get a diff that was checked by tests that actually ran.
+It is not tied to one AI company. Use **ChatGPT (sign in with your plan)**, **OpenAI, Anthropic Claude, Google Gemini or Groq API keys**, or the free built-in demo models. You can switch models in the middle of a chat, and you can **replay any step with two different models side by side** to see which one really does the job better.
 
-Two features make it a lab:
-- **Constraint survival:** a rule like *“Do not edit legacy/.”* is pinned in its exact wording, survives context resets, and is enforced on every write path. The app shows whether the agent *attempted* a prohibited edit, even when the final folder is unchanged.
-- **Compare from here:** freeze a real run at any completed step and run two or three independent continuations, with different models or different handoffs, judged by the same checks.
+> **Live demo:** [dinner-produce-sandlot.ngrok-free.dev](https://dinner-produce-sandlot.ngrok-free.dev/)
+>
+> Create an account with any email and password to try it. On your first visit, ngrok shows a short notice page; select **Visit Site** to continue.
+>
+> The demo is served from a personal machine and may occasionally be offline. If it is unavailable, please email [singhamanjot014@gmail.com](mailto:singhamanjot014@gmail.com) and I will bring it back online.
 
-The demo uses scripted mock models: $0, no keys.
+<p align="center"><img src="docs/screenshots/17-comparison-result.png" alt="Gemini 3.5 Flash-Lite and GPT-6.2 Sol continuing the same feature task from the same checkpoint; both pass every check with different steps, tokens, time and cost" width="92%"></p>
+<p align="center"><sub>A real comparison: Gemini 3.5 Flash-Lite and GPT-6.2 Sol continue the same feature task from the same checkpoint, on identical files and with the same grader. Both pass every check; the difference is in how they got there (13 vs 4 steps, 27.5k vs 6.4k input tokens, $0.0111 vs plan allowance).</sub></p>
 
-## Quick start (no API keys, no credits)
+**[Live demo](https://dinner-produce-sandlot.ngrok-free.dev/)** · **[Why AJS](#why-ajs)** · **[Feature tour](#feature-tour-with-screenshots)** · **[Quick start](#quick-start)** · **[Architecture](#architecture)** · **[Models and connections](#models-connections-and-spend)** · **[Share it with friends](#share-it-hosted-accounts-and-admin)** · **[Commands](#commands)**
 
-Requires Node.js 18.18+ and Docker Desktop (for running tests and commands in the sandbox).
+> 📸 **All screenshots are in [`docs/screenshots/`](docs/screenshots/).** They were taken from a real session using real models (ChatGPT-plan `gpt-6.2-sol` and `gpt-6-luna`, Gemini `gemini-3.5-flash-lite`) and real Docker test runs, not mock-ups. Email addresses were replaced with `@example.com` placeholders.
+
+---
+
+## Why AJS
+
+A normal AI chat gives you an answer and asks you to trust it. AJS is built for the moment *after* the answer, when you need to know whether the change is right, what it touched, and whether another model would have done better.
+
+| | Typical single-provider AI chat | **AJS** |
+|---|---|---|
+| **Models** | One company's models | ChatGPT plan, OpenAI, Claude, Gemini, Groq and free demo models in one app. Pick one per message, or let **Auto** choose. |
+| **How you pay** | That company's subscription | **Bring your own API key**, **sign in with your ChatGPT plan**, or turn on **Free API usage only** so nothing paid can run. |
+| **Your code** | Pasted into a chat box | Works on a **copy** of your folder or repo. Your original files are never changed; you get a diff and a `.patch`. |
+| **Running code** | Usually not, or out of sight | Commands and tests run in a **locked-down Docker sandbox** (no network by default), and every step appears in a **timeline**. |
+| **"Is it correct?"** | You find out later | **Independent checks** the agent did not write, plus an optional **LLM-as-a-judge** review of the exact diff. A failed check can never be overruled by a "looks good". |
+| **"Would another model do better?"** | Start over and compare by hand | **Compare from here**: fork any checkpoint and run two models (or two handoff styles) from identical files, judged by the same checks. |
+| **Rules like "don't touch `legacy/`"** | Forgotten when the chat gets long | Stored outside the conversation, re-sent in every fresh session, and **enforced** on files and commands. |
+| **Long conversations** | Old messages silently drop out | A live **context window** meter, rolling summaries, and **Export / Import context** to move a conversation into a new chat or another AI. |
+| **Sharing with others** | Everyone needs their own account | **Hosted mode**: friends sign up with email and password and use *your* connections without seeing your keys. You set their daily $, requests per minute and models. |
+| **Where data lives** | The provider's cloud | On your machine (`.data/`, git-ignored). Saved keys are encrypted with AES-256-GCM. |
+
+---
+
+## Feature tour (with screenshots)
+
+### 1. Start a chat and pick what it works on
+
+The new-chat screen defaults to **Just chat**. In one place you can pick the model, attach an image or PDF, import an earlier conversation, or switch to a project. Before anything is sent, AJS shows **which model will answer, which connection pays for it, and the worst-case cost of the first call**.
+
+<p><img src="docs/screenshots/01-new-chat.png" alt="New chat screen" width="49%"> <img src="docs/screenshots/03-route-details.png" alt="Route preview showing model, connection, billing and estimated first-call cost" width="49%"></p>
+
+**What should this chat work on?** (Settings → Project & model)
+
+| Choice | What the agent gets | Where the result goes |
+|---|---|---|
+| **Just chat** | The conversation, plus any attached file | A reply. No tools, no sandbox. |
+| **Sample project** | A copy of a bundled practice project | Proposed changes and a downloadable patch |
+| **Local folder / repository** | A snapshot of your folder (uncommitted changes included; `.git` and `node_modules` skipped) | A diff and a `.patch`. Your folder is never modified. |
+| **Empty folder** | A brand-new project | Each reply's files are saved into the folder you chose. Files you edit yourself are never overwritten. |
+
+<p><img src="docs/screenshots/06-settings-project-model.png" alt="Settings: project and model defaults" width="49%"> <img src="docs/screenshots/19-empty-folder-review-toggle.png" alt="Empty folder project with a required save folder and the Review before saving toggle" width="49%"></p>
+
+### 2. Many models, your keys, your ChatGPT plan
+
+The model picker next to **Send** lists every model you can use right now, from every connected provider. **Settings → Connections & billing** is where you add API keys, **Continue with ChatGPT** (your plan allowance, not API billing), choose default connections, and **sign out or remove a key** at any time. Removing a connection takes effect before the next model call.
+
+<p><img src="docs/screenshots/09-model-picker.png" alt="Model picker listing ChatGPT-plan, Gemini and Groq models" width="49%"> <img src="docs/screenshots/04-settings-connections.png" alt="Connections and billing with providers and the free-only switch" width="49%"></p>
+<p><img src="docs/screenshots/05-connection-openai-models.png" alt="OpenAI provider signed in with a ChatGPT plan, listing plan models and a Sign out button" width="49%"> <img src="docs/screenshots/05b-connections-keys.png" alt="API-key connections for Gemini and Anthropic" width="49%"></p>
+
+- **Free API usage only** blocks paid and unknown tiers, with a separate opt-in for subscription usage.
+- **Permissions** decide which providers may receive your code, whether file edits need approval, and whether the sandbox may use the network.
+
+<p><img src="docs/screenshots/07-settings-permissions.png" alt="Permissions: data sharing per provider, approvals, sandbox network" width="60%"></p>
+
+### 3. Just chat, with a visible context window
+
+Ask anything. Follow-ups remember the conversation, even when you switch models mid-chat. Every reply has **Run details**: the model, the tokens used, **how much of the context window is left**, who reported the numbers (the provider or an estimate), the cost, and **why this model was chosen**.
+
+<p><img src="docs/screenshots/20-just-chat.png" alt="A two-message chat with a ChatGPT model" width="49%"> <img src="docs/screenshots/21-context-window.png" alt="Run details with context window usage, tokens, cost and routing reason" width="49%"></p>
+
+Long chats are handled for you. Recent turns are sent word for word, and older ones are folded into a rolling summary that keeps your decisions and corrections. If a reply is still running, new messages are queued.
+
+### 4. A project run: result, approvals, timeline, proposed changes
+
+Give it a task on a project. The agent lists, searches and reads files, makes targeted edits, and runs the tests in Docker. If you chose *ask before edits*, it pauses and shows the exact change for you to **Approve** or **Deny**.
+
+<p><img src="docs/screenshots/10b-approval.png" alt="Run paused for approval of an exact edit" width="49%"> <img src="docs/screenshots/10-run-result.png" alt="Finished run with the agent's answer and the checks verdict" width="49%"></p>
+
+Every reply opens into four sections:
+
+- **Run details**: model, project, usage, context window, cost, data sharing, limits, routing reason.
+- **Verification & rules**: pinned rules, what was enforced, and the verification report.
+- **Timeline**: every model call, tool call, result, approval and checkpoint, in order.
+- **Proposed changes**: the full diff per file, plus **Download .patch**.
+
+<p><img src="docs/screenshots/11-run-details.png" alt="Run details" width="49%"> <img src="docs/screenshots/13-timeline.png" alt="Timeline with tool calls, results and checkpoints" width="49%"></p>
+<p><img src="docs/screenshots/14-proposed-changes.png" alt="Proposed changes with a unified diff" width="49%"> <img src="docs/screenshots/12-verification-rules.png" alt="Verification report showing an independent check that failed" width="49%"></p>
+
+In this real run, ChatGPT fixed the duplicate-alert bug and said "all tests pass", but it had also edited an existing test file. AJS's independent check caught that and marked the run **Checks FAILED**. The model's own claim is not the verdict.
+
+### 5. Rules that survive, checks that are independent
+
+- **Pinned rules.** "Do not edit legacy/" is saved word for word outside the conversation and re-sent in every fresh session. Path rules are **enforced**: file tools refuse the edit, the sandbox mounts the path read-only, and the result is compared against the original. Attempts are recorded even when blocked.
+- **Three kinds of test evidence.** Existing tests (written before the run), agent-written tests, and **independent checks** the agent never saw, such as "new tests fail on the original code" and "pre-existing tests were not modified".
+- **Requirements from your request** are listed one by one as verified, or as still needing a human.
+
+### 6. Team mode: planner → coder ∥ test writer → reviewer → one repair
+
+For bigger tasks, AJS can run a small team on the same model. A planner splits the work; a coder and a test writer work in parallel on separate copies; a reviewer checks the merged result; and at most one repair round fixes what the reviewer found. Each role's calls and tokens are shown.
+
+<p><img src="docs/screenshots/31-team-verification.png" alt="Team run verification: roles, calls, tokens, independent checks, reviewer request and repair round" width="70%"></p>
+
+In this run (ChatGPT `gpt-6.2-sol`), the reviewer found an overflow edge case. The repair round fixed it, and all 9 tests plus every independent check passed. [Team run reply](docs/screenshots/30-team-run.png)
+
+### 7. LLM-as-a-judge: review the exact diff
+
+Click **Review changes** after a project reply, or turn on **Review before saving** for Empty-folder projects. A separate model call sees your request, the exact diff, the agent's answer and the check results, and returns **Pass / Fail / Uncertain** with evidence for each file.
+
+- A failed check always makes it **Fail**. A cut-short diff can never **Pass**.
+- With *Review before saving*, nothing is written to your folder unless it passes. Otherwise you choose **Save to folder** or **Keep unsaved**.
+- A review belongs to one exact diff, so reloading or clicking twice never pays twice.
+
+<p><img src="docs/screenshots/40-change-review.png" alt="Change review with a Fail verdict and per-file evidence, above the diff" width="70%"></p>
+
+Here the judge (ChatGPT) failed a change that *worked*. It said the extra regression tests went beyond the "smallest correct fix" the user asked for: a judgement that plain tests can't make.
+
+### 8. Compare from here: two models, same starting point
+
+Every completed step of a direct-path run saves a **checkpoint**: the agent's state plus a hash of every file. Click **Compare from here** on any checkpoint and choose:
+
+- **Different models, same handoff**: who solves it better from this exact point?
+- **Same model, different handoffs**: does a free-text summary, structured notes or the recent messages help the agent resume best?
+
+Each branch gets its own copy of the files at that moment, the same rules, the same permissions and **the same grader**. The preview shows the worst-case spend, and paid runs need your explicit approval.
+
+<p><img src="docs/screenshots/15-compare-from-here.png" alt="Compare from here dialog: Gemini 3.5 Flash-Lite vs GPT-6.2 Sol, handoff, spend limit and approval" width="49%"> <img src="docs/screenshots/18-comparison-branch-details.png" alt="Comparison with each branch's handoff and changes since the checkpoint" width="49%"></p>
+
+**This real comparison** gave both models a feature task on the inventory sample: add `lowStockReport(inventory, threshold)`, test it in a new file, and document it. It forked the run after the agent had read the code (step 1):
+
+| | Branch A · `gemini-3.5-flash-lite` | Branch B · `gpt-6.2-sol` |
+|---|---|---|
+| Result | ✓ **Verified**: every automated check passed | ✓ **Verified**: every automated check passed |
+| Independent checks | existing tests pass · its new tests pass · new tests fail on the original code · old tests untouched | same four, all passed |
+| Steps / model calls | 13 / 13 | 4 / 4 |
+| Tokens in / out (reported by the provider) | 27,525 / 1,148 | 6,446 / 842 |
+| Active time | 20.5 s | 23.1 s |
+| Cost | $0.0111 (catalog estimate, Gemini API key) | ChatGPT plan allowance (no API billing) |
+| Files changed since the checkpoint | `README.md`, `src/report.js`, `test/report.test.js` | `README.md`, `src/report.js`, `test/report.test.js` |
+
+That is one run on one task, not a benchmark. It shows what the comparison makes visible beyond "did it work": both models delivered a verified feature, but Flash-Lite took three times as many steps and four times the input tokens to get there, while finishing slightly faster.
+
+### 9. Portable context: Export, Import, New chat with import
+
+- **Export context** downloads a compact Markdown brief of the chat: decisions, constraints, results and open questions, with known secrets redacted. Paste it into any AI, or import it here later.
+- **Import context** attaches a brief to a chat as background, shown as a chip with its size.
+- **New chat with import** starts a fresh chat that already knows the old one.
+
+<p><img src="docs/screenshots/60-export-context.png" alt="Export context notice: messages 1-2, about 481 tokens, no model call" width="49%"> <img src="docs/screenshots/61-import-context-preview.png" alt="Import context preview showing the brief before it is attached" width="49%"></p>
+<p><img src="docs/screenshots/63-import-attached.png" alt="New chat with the imported context attached" width="49%"> <img src="docs/screenshots/64-imported-chat-reply.png" alt="The new chat answering from the imported context" width="49%"></p>
+
+In the last screenshot, a brand-new chat correctly answers "PostgreSQL… `payment_idempotency`". It knew this only from the imported brief. [New chat with import](docs/screenshots/62-new-chat-with-import.png)
+
+### 10. Search, attachments, and the rest of the chat basics
+
+- **Search chats**, reopen any turn, stop a running reply, queue or cancel follow-ups, delete chats.
+- **Attach file**: one PNG, JPEG, WebP or PDF (up to 4 MiB) per message, sent natively to Gemini, OpenAI and Claude.
+
+<p><img src="docs/screenshots/08-search-chats.png" alt="Search chats" width="60%"></p>
+
+### 11. Benchmarks
+
+`npm run eval` runs repeatable tasks: a calculator bug, duplicate payment alerts, inventory restock, and repository exploration. **Hidden graders** run on a scratch copy the agent can't see. The **Benchmarks** screen separates measured model behaviour from deterministic harness checks: how well each handoff keeps the exact path, failed check and original instruction, and whether protected paths stayed blocked after a context reset.
+
+<p><img src="docs/screenshots/50-benchmarks.png" alt="Benchmarks screen with measured model behaviour and harness checks" width="70%"></p>
+
+The bundled batch shown uses scripted demo models ($0). Paid benchmark runs need `--confirm-spend`, and Auto routing only uses live results after 5 comparable runs.
+
+---
+
+## Share it: hosted accounts and admin
+
+Run AJS once and let friends or teammates use it from their browser:
+
+- **Email + password sign-up**, sign-in and sign-out (optional Google sign-in).
+- **Private workspaces**: each person has their own database and chats. Nobody sees anyone else's.
+- **Your connections, never your keys**: people use the models you connected (including your ChatGPT plan), and they see connections read-only.
+- **You are the admin**: per person, set a **daily USD limit**, **requests per minute**, and **which models** they may use (a dropdown of every model). You can also block an account. The **Usage by model** column shows each person's requests per model, today and for the last 7 days.
+- **Their projects stay on their computer**: a person's *Empty folder* project is written into a folder they pick in their browser. AJS keeps only a working copy, and files they edit themselves are never overwritten. Browsers without folder access get a `.zip`.
+
+<p><img src="docs/screenshots/70-hosted-sign-in.png" alt="Hosted sign-in page" width="32%"> <img src="docs/screenshots/73-hosted-person-chat.png" alt="A signed-in person chatting with a ChatGPT model through the admin's connection" width="32%"> <img src="docs/screenshots/75-hosted-person-empty-folder.png" alt="A person's Empty-folder project: choose a folder on your computer or download a zip" width="32%"></p>
+<p><img src="docs/screenshots/78-admin-limits-saved.png" alt="Admin page: per-person daily limit, requests per minute, models dropdown (5 of 21) and usage by model" width="64%"> <img src="docs/screenshots/79-hosted-person-models.png" alt="The person's model picker now shows only the 5 models the admin allowed" width="32%"></p>
+
+On the left, the admin gives `person@example.com` $1/day, 10 requests/minute and 5 of the 21 models, and sees their real `gpt-6.2-sol` request. On the right, that person's model picker now offers exactly those 5 models.
+
+More hosted screens: [create account](docs/screenshots/71-hosted-create-account.png) · [person's home](docs/screenshots/72-hosted-person-home.png) · [person's read-only connections](docs/screenshots/74-hosted-person-connections.png) · [admin's app with the Admin link](docs/screenshots/76-hosted-admin-app.png) · [admin page](docs/screenshots/77-admin-page.png). Setup: [docs/HOSTED.md](docs/HOSTED.md).
+
+---
+
+## Quick start
+
+You need **Node.js 18.18+**, npm, and **Docker Desktop** (for running project commands; plain chat works without it).
 
 ```bash
-npm install
-npm run demo
+npm ci
+npm run demo          # builds the UI, starts the server + background worker
 ```
 
-Open http://localhost:5317, click **Try the demo**, then **Send message**. The full walkthrough, including the forced context reset and *Compare from here*, is in [docs/DEMO.md](docs/DEMO.md).
+Open **http://localhost:5317**. With no keys, the free scripted demo models answer, so you can try everything at $0. To use real models, open **Settings → Connections & billing** and add a key or **Continue with ChatGPT**. You can also copy `.env.example` to `.env`.
 
-The launcher runs the web server and the worker as two processes. Type `rs` + Enter to kill -9 the worker and start a new one, which is how you try crash recovery. Type `q` + Enter to quit. Without Docker the app still starts, but every command is refused (never run on your machine) and the UI says why.
+**The 2-minute demo** (no keys needed):
+
+1. In **New chat**, click **Try the demo**, then **Send**. The task is to fix duplicate payment alerts without touching `legacy/`.
+2. Open **Timeline**. A deliberately small context budget forces a fresh model session, and the pinned rule survives it. Open **Verification & rules** to see the tests, the protected files and any blocked attempts.
+3. At the checkpoint after the failing test, click **Compare from here → Different models, same handoff → Start 2 branches**. Both branches fix the bug; branch B tries to edit `legacy/format.js` and AJS blocks and records it.
+
+Full walkthrough: [docs/DEMO.md](docs/DEMO.md). For a terminal-only check of the same flow, run `npm run e2e`.
+
+**Host it for others:** `npm run hosted:local` (preview at http://localhost:5319). The first account, or `RUNBACK_ADMIN_EMAIL`, becomes the admin. For a public HTTPS address, set `RUNBACK_PUBLIC_ORIGIN` and run `npm run hosted` behind an HTTPS proxy or tunnel. See [docs/HOSTED.md](docs/HOSTED.md).
+
+---
+
+## Architecture
+
+The Express server prepares a working copy and queues the run in SQLite. A separate **background worker** claims it and drives the agent loop, so closing the browser (or even killing the worker) never loses a run. The browser reads progress, approvals and results through the API.
+
+```mermaid
+flowchart LR
+    subgraph client ["Client"]
+        ui["React + Vite<br/>Chat, timeline, comparisons"]
+    end
+    subgraph server ["Server · Node.js + TypeScript"]
+        api["Express API<br/>Run setup and hosted accounts"]
+        worker["Background worker<br/>Orchestrator and agent loop"]
+        tools["Tool executor<br/>Policy and approvals"]
+        verify["Verification<br/>Checks and change review"]
+        adapter["Provider adapters<br/>Disclosure gate"]
+    end
+    subgraph data ["Data · .data/"]
+        db[("SQLite<br/>Run queue, state, tool journal")]
+        files[("Project files<br/>Baseline, working copy, checkpoints")]
+    end
+    subgraph isolated ["Isolated execution"]
+        docker["Docker container<br/>Read-only root filesystem<br/>Network off by default"]
+    end
+    subgraph providers ["External model services"]
+        models["OpenAI and ChatGPT plan<br/>Anthropic · Gemini · Groq"]
+    end
+
+    ui <-->|"Tasks, approvals, results"| api
+    api <-->|"Queue runs, read status"| db
+    api -->|"Prepare project copy"| files
+    worker <-->|"Claim runs, journal steps"| db
+    worker --> tools
+    worker --> verify
+    worker --> adapter
+    tools <-->|"Read and edit"| files
+    tools -->|"Run commands"| docker
+    verify -->|"Run tests"| docker
+    docker -.->|"Mount working copy"| files
+    adapter -->|"Allowed requests"| models
+```
+
+**[Architecture and code walkthrough →](docs/ARCHITECTURE.md)**
+
+- **Crash-safe edits.** Before writing, the executor journals each file's expected hashes before and after. A new worker recognises an edit that was already applied, and pending approvals survive restarts. [Executor](src/core/executor.ts) · [Restart test](tests/restart.test.ts)
+- **Fair comparisons.** A checkpoint stores the agent state and a manifest of file hashes. Branches restore their own copies with the same rules, permissions and grader. [Checkpoints](src/core/checkpoints.ts) · [Comparison service](src/server/compareService.ts)
+- **Separate evidence.** Completion, test verdicts, protected-file checks and reviewer opinions are recorded separately, so a reply can honestly show **No automated checks applied**. [Verifier](src/core/verify.ts) · [Change review](src/core/changeReview.ts)
+- **Context that fits.** The harness reserves room for the reply, moves long tool outputs behind references, compacts earlier work into notes, and can start a fresh session on the same model without losing pinned rules. [Context manager](src/core/contextManager.ts) · [Constraint ledger](src/core/constraints.ts)
+
+To follow one turn through the code, start at the [run service](src/server/runService.ts), then the [worker](src/worker/worker.ts), then the [agent loop](src/core/harness.ts).
+
+---
+
+## Models, connections and spend
+
+| Provider | Adapter | How to connect |
+|---|---|---|
+| **OpenAI** | Responses API | API key, or **Continue with ChatGPT** (uses your plan's allowance, not API billing) |
+| **Anthropic** | Messages API | API key, or **Link your Claude organization** (operator-registered installs) |
+| **Google Gemini** | `generateContent` | API key, or **Continue with Google** (your own OAuth client) |
+| **Groq** | OpenAI-compatible | API key |
+| **Demo** | Scripted | Nothing: works offline at $0 |
+
+- **Auto routing** picks a model using your data-sharing permissions, tool support, context size and budget. It prefers models with enough comparable live benchmark results, and otherwise uses the configured defaults. The route preview explains the choice and lists excluded models.
+- **One run, one pinned connection.** If a key runs out of quota or is removed, the run pauses so you can retry, reconnect, or explicitly switch models.
+- **Spend limits** per run and per comparison branch. Every call is checked against its worst case before it is sent. Catalog prices are estimates; the real charge depends on your connection.
+
+### Verified with real models
+
+| Connection | Verified live |
+|---|---|
+| **ChatGPT plan** | Chats, project runs with tool calls, a Team run, checkpoint comparisons (`gpt-6.2-sol` vs `gpt-6-luna`, and vs Gemini `gemini-3.5-flash-lite`), an LLM-as-a-judge review, context import, and hosted people using the admin's plan |
+| **Gemini API key** | Chat, tool use, an image attachment, and a verified feature branch in a checkpoint comparison (`gemini-3.5-flash-lite`) |
+| **Groq API key** | Chat (`openai/gpt-oss-120b`) |
+
+OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organization linking are covered by automated tests but have not yet been verified against the live services. The bundled benchmark batch uses scripted models. [Provider setup and verification record](docs/PROVIDERS.md) · [Model catalog](config/models.json)
+
+---
+
+## Safety and privacy
+
+- **Sandbox.** Generated commands run in Docker as a non-root user, with a read-only root filesystem, dropped capabilities, CPU, memory, process and time limits, and **no network unless you allow it**. [Sandbox](src/sandbox/docker.ts)
+- **Approvals.** Sensitive paths, whole-file replacements and unapproved commands wait for you. [Tool policy](src/core/policy.ts)
+- **Disclosure gate.** Each model request is checked against the providers you allowed and stripped of known credentials. [Disclosure gate](src/core/disclosure.ts)
+- **Your data stays with you.** Runs, checkpoints, copies and attachments live under the git-ignored `.data/`. Saved keys are encrypted with AES-256-GCM. [Secret store](src/connections/secretStore.ts)
+- **Hosted isolation.** Separate databases per person, hashed sessions, `__Host-` secure cookies, origin checks, sign-in throttling, and spend reservations before every call. [Hosted service](src/hosted/service.ts)
+
+---
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `npm run demo` | Build the UI, start server + worker (port 5317, override with `PORT`) |
-| `npm run e2e` | End-to-end check of the real launcher with an empty data folder and no keys: empty folder, existing repo, pinning, approvals, worker restart, rollover + rules, both comparison modes |
-| `npm test` | Test suite (vitest; real Docker where it matters; live API tests skipped) |
-| `npm run typecheck` / `npm run check` | Type check / type check + tests |
-| `npm run eval` | Optional benchmark: the $0 scripted-mock suite. Results under **Benchmarks** in the UI |
-| `npm run test:live` | **Opt-in, costs money:** one tiny real call per provider whose key is in `.env` |
-| `npm run server` / `npm run worker` / `npm run sandbox:pull` | Start either process alone / pull the sandbox image |
+| `npm run demo` | Build the UI and start the server + worker on port 5317 |
+| `npm run hosted:local` / `npm run hosted` | Hosted preview on port 5319 / hosted service behind HTTPS |
+| `npm test` | Vitest suite: worker recovery, comparisons, rules, attachments, change review, portable context, hosted accounts and isolation, browser folder sync, Docker-backed checks |
+| `npm run typecheck` / `npm run check` | Type check / type check + all tests |
+| `npm run e2e` | Ten checks against the real launcher, including killing and restarting the worker, protected paths after a context reset, and both comparison modes ($0) |
+| `npm run eval` | Key-free benchmark; writes a report under `.data/evals/` |
+| `npm run test:live` | Opt-in live provider calls using `.env` keys (may cost money) |
+| `npm run server` / `npm run worker` / `npm run sandbox:pull` | Run the services separately / pull the sandbox image |
+| `npm run dev:web` / `npm run build:web` | Vite dev UI / production UI build |
 
-## What's inside
+## Current scope
 
-- **Harness** (`runAgent()`): model → tool calls → validation, path and symlink guard, permissions, pinned rules → execution in the workspace copy or the sandbox → results back. State is saved after every action, so a killed worker resumes without duplicate edits.
-- **Orchestration** (`runTask()`):
-  - Simple tasks use one agent.
-  - Larger coding tasks use a team: planner → coder ∥ test writer in separate copies → merge → checks → reviewer → at most one repair.
-  - The verdict comes from executed checks, never from the reviewer.
-- **One model per run, routed locally** (`routeTask()`):
-  - Auto filters by data sharing, keys, tool support, context size and budget, then uses comparable benchmark results or a configured default, and explains why.
-  - If the pinned model fails, the run pauses: retry it, or approve a switch.
-- **Context manager** (`fitContext()`): before every call it estimates the request. If it's too big, old outputs become references, then structured notes, then a fresh context on the same model.
-- **Pinned rules** (`buildLedger()`): rules naming a path are enforced by the harness through denied file tools, read-only mounts and reverts. Other rules are labelled advisory.
-- **Compare from here:**
-  - Content-addressed checkpoints at every tool boundary.
-  - Branches from a checkpoint start from identical files, stay isolated, and face the same grader.
-  - Comparing paid models needs an explicit spend confirmation.
-- **Benchmarks** (optional): hidden, read-only graders. Results record fixture and grader versions, the model, repetitions, pass rate, latency, tokens and cost. Deterministic harness results are kept apart from measured model behaviour, and only comparable live results feed Auto.
-- **MCP** (optional, off by default): a read-only local docs server, audited like built-in tools.
+Project verification targets Node.js projects. Checkpoints are saved on direct-path project runs. Team roles work in separate copies, and plain chat has no tool steps to checkpoint. Branch restoration skips symlinks. Token and cost figures are estimates unless marked "reported by the provider", and four synthetic benchmark tasks say little about other repositories. The [architecture walkthrough](docs/ARCHITECTURE.md) maps each of these to the code.
 
-Architecture diagram, code walkthrough (which function to read first for each component), data model, safety model, and *development resume vs runtime resume*: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Connecting providers (optional)
-
-Open **Settings → Connections & billing**, or put keys in `.env` (`cp .env.example .env`). Full setup steps and what each option bills: [docs/PROVIDERS.md](docs/PROVIDERS.md).
-
-| Provider | You have a key | You have only an account | You have neither |
-|---|---|---|---|
-| **OpenAI** | Runs use the key: **paid API usage** | **Continue with ChatGPT** (preview): runs use your **ChatGPT plan allowance**, but only if you approve plan usage on OpenAI's consent screen; sign-in alone (identity) keeps model use disabled | The run waits, paused, with its task kept; Settings offers *Continue with ChatGPT* and the key page |
-| **Anthropic** | Runs use the key: **paid API usage** | A personal Claude subscription can't be used: Anthropic doesn't allow third-party apps to use Claude.ai login. **Link your Claude organization** (beta, org pays at its own rates) appears only on installs whose operator registered a Claude OAuth app | The run waits; Settings links to the key page |
-| **Google Gemini** | Runs use the key; billing is the key's project: **free tier** if you confirm it is, otherwise **unknown/paid** | **Continue with Google**: needs your own Cloud project + Desktop OAuth client; AJS verifies API access and reads the project's billing (**verified free** when billing is off) | The run waits; Settings offers Google sign-in and the key page |
-| **Groq** | Runs use the key: **free plan** if you confirm it, otherwise unknown/paid | Groq has no account sign-in for apps: "Open Groq Console to create a key" (stays *pending* until a key is pasted) | The run waits; Settings opens the console + key field |
-
-- **One connection per run, never switched silently:** a run is pinned to the connection it started with. If a sign-in expires, consent is missing, or a quota runs out, the run is checkpointed and paused with the choices: reconnect, add a key, wait and retry, or an explicit switch. A free-tier failure never triggers a paid retry.
-- **Free API usage only** (Settings) excludes paid and unverified connections; using your ChatGPT plan is a separate opt-in.
-- **Keys and tokens** are read only by the server and worker, kept encrypted in `.data/secrets/` (git-ignored) or `.env`, never shown again in the UI, never passed to the sandbox, never stored in the database or put in prompts, logs or exports, and never sent to a provider the run's data-sharing choice doesn't allow.
-
-```bash
-npm run test:live           # optional: one tiny real call per configured provider (keys in .env)
-```
-- **Model IDs and prices:** in `config/models.json`, each with its source and date. Costs shown in the app are estimates from these prices.
-- **No accidental spending:** nothing paid starts by itself. Comparisons and benchmarks that use paid models show the worst-case spend and require you to confirm it.
-
-| Adapter | API |
-|---|---|
-| `src/core/providers/anthropic.ts` | Messages API (`@anthropic-ai/sdk` 1.17.0) |
-| `src/core/providers/openai.ts` | Responses API (`openai` 6.49.0, stateless, encrypted reasoning replay); ChatGPT-plan mode (streamed, `store:false`) |
-| `src/core/providers/gemini.ts` | Gemini API `generateContent` (REST through the disclosure gate; API key or OAuth + `x-goog-user-project`) |
-| `src/core/providers/openaiCompat.ts` | Groq OpenAI-compatible chat completions (`openai` SDK, Groq base URL) |
-| `src/connections/oauth.ts` | Continue with ChatGPT · Continue with Google · Link your Claude organization |
-| `src/core/providers/mock.ts` | none (scripted) |
-
-## Safety in one paragraph
-
-Your folder is never written: each run works on a copy, and you apply the `.patch` yourself. Generated code runs only in Docker:
-- non-root, network off by default, memory/CPU/process limits;
-- a read-only root filesystem, all capabilities dropped;
-- no host environment, so no API keys.
-
-Secret-looking files, CI and VCS config, and unapproved commands need your approval. Tool output is treated as untrusted data. Details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#safety-model).
-
-## Known limitations
-
-- **Auto routing** uses the configured default until live benchmark results exist.
-- **ChatGPT plan sign-in** is a preview: OpenAI says plan access is offered to "a select group of commercial partners", so it may not be available for this app.
-- **Free-tier status:** AJS can check it only for Gemini via Google sign-in (project billing). For Gemini keys and Groq it relies on your confirmation, and says so.
-- **Credential storage** is AES-256-GCM in the data folder with a local key file: protection against accidental disclosure, not an OS keychain.
-- **Node only:** tests can only run for Node projects (the sandbox image is `node:20-alpine`). Other languages are reported as "not run".
-- **Token counts before a call** are local estimates, not provider counts.
-- **Checkpoints** exist only for direct-path runs, not team runs. Symlinks are not restored in branches.
-- **Small benchmark:** four synthetic tasks. The free-text summary handoff is the agent's own words, not a summary written by a model.
-- **Minimal MCP client:** it covers only what the bundled read-only docs server needs and has not been tested with other servers.
+**Stack:** TypeScript · Node.js · Express · React + Vite · SQLite (`better-sqlite3`) · Docker · Vitest

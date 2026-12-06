@@ -89,7 +89,8 @@
         "reasoning": true
       },
       "options": {},
-      "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04"
+      "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04",
+      "liveVerified": "2026-12-05: real runs through AJS via Continue with ChatGPT (ChatGPT plan, not an API key; 3 succeeded chats)"
     },
     {
       "id": "gpt-5.4-mini",
@@ -131,7 +132,8 @@
         "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite (free tier: \"Free of charge\"; function calling supported)",
         "checked": "2026-12-05",
         "note": "Free-tier request limits are per project and not published in the docs; see https://aistudio.google.com/rate-limit. Free-tier data may be used to improve Google products."
-      }
+      },
+      "liveVerified": "2026-12-05: real runs through AJS with the user's Gemini API key (7 succeeded: chats, a project run with tool calls, an image attachment)"
     },
     {
       "id": "gemini-3.6-flash",
@@ -179,7 +181,8 @@
         "source": "https://console.groq.com/docs/rate-limits (Free plan limits listed for openai/gpt-oss-120b; tool use per https://console.groq.com/docs/tool-use)",
         "checked": "2026-12-05",
         "note": "Groq's docs show inconsistent Free-plan numbers (30 RPM / 1K RPD / 8K TPM / 200K TPD in the table); your real limits: https://console.groq.com/settings/limits."
-      }
+      },
+      "liveVerified": "2026-12-05: real runs through AJS with the user's Groq API key (6 succeeded chats)"
     },
     {
       "id": "openai/gpt-oss-20b",

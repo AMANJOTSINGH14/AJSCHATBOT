@@ -7,7 +7,7 @@ import type { RunEvent } from "../core/harness";
 
 export type Db = Database.Database;
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 16;
 
 export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "step_limit", "time_limit", "budget_exceeded", "checks_failed"];
 
@@ -63,6 +63,19 @@ export interface RunRow {
   connection_id: string | null;
   /** Why a paused run is paused: needs_connection | auth | quota | unavailable | refused (Milestone 9). */
   pause_kind: string | null;
+  /** "Empty folder" projects: the folder the user chose; each finished turn is copied there. Null = nothing is saved out. */
+  output_dir: string | null;
+  /** Follow-up turns (Milestone 10): JSON {state: pending|ready, block, minimal, stats, usage, inflight}. Null = no earlier messages handled this way (first turn, legacy follow-up). */
+  chat_history: string | null;
+  /** "Empty folder" turns: JSON {at, files, bytes} once the save folder was snapshotted at the start of this turn (never retaken on resume). */
+  output_snapshot: string | null;
+  /** Milestone 11: 1 = the user asked for an LLM review of THIS turn's file changes before they are saved to the folder. */
+  review_before_save: number;
+  /**
+   * Milestone 11: JSON {state: held | saved | not_saved, reason, at, reviewId?, result?} when this turn's save to the
+   * folder waited for the user's decision (review failed / uncertain / not completed). Null = the normal automatic save.
+   */
+  save_state: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -106,6 +119,139 @@ function migrate(db: Db): void {
     );
     CREATE INDEX IF NOT EXISTS chat_turns_root ON chat_turns(root_id);`);
     db.pragma("user_version = 9");
+  }).immediate();
+  if (version < 10) db.transaction(() => {
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "output_dir")) db.exec("ALTER TABLE runs ADD COLUMN output_dir TEXT;");
+    db.pragma("user_version = 10");
+  }).immediate();
+  // Messages sent while a reply is still running: they wait here and go out, in order, when it finishes.
+  if (version < 11) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS chat_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      root_id TEXT NOT NULL REFERENCES runs(id),
+      message TEXT NOT NULL,
+      model_id TEXT,
+      status TEXT NOT NULL DEFAULT 'waiting',
+      run_id TEXT REFERENCES runs(id),
+      error TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS chat_queue_root ON chat_queue(root_id, status);`);
+    db.pragma("user_version = 11");
+  }).immediate();
+  // Milestone 10: ONE portable rolling summary per chat (keyed by the chat's first turn) + per-turn prepared history.
+  if (version < 12) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS chat_summaries (
+      root_id TEXT PRIMARY KEY REFERENCES runs(id),
+      summary TEXT NOT NULL,
+      covered_turn_id TEXT NOT NULL REFERENCES runs(id),
+      covered_turns INTEGER NOT NULL,
+      version INTEGER NOT NULL,
+      model_id TEXT,
+      updated_at TEXT NOT NULL
+    );`);
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "chat_history")) db.exec("ALTER TABLE runs ADD COLUMN chat_history TEXT;");
+    db.pragma("user_version = 12");
+  }).immediate();
+  // Empty-folder turns start from a fresh snapshot of the save folder; this marks it as taken.
+  if (version < 13) db.transaction(() => {
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "output_snapshot")) db.exec("ALTER TABLE runs ADD COLUMN output_snapshot TEXT;");
+    db.pragma("user_version = 13");
+  }).immediate();
+  // Milestone 11: optional LLM review of a turn's file changes (before saving, or after the reply).
+  if (version < 14) db.transaction(() => {
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "review_before_save")) db.exec("ALTER TABLE runs ADD COLUMN review_before_save INTEGER NOT NULL DEFAULT 0;");
+    if (!cols.some((c) => c.name === "save_state")) db.exec("ALTER TABLE runs ADD COLUMN save_state TEXT;");
+    const qcols = db.prepare("PRAGMA table_info(chat_queue)").all() as { name: string }[];
+    if (!qcols.some((c) => c.name === "review_before_save")) db.exec("ALTER TABLE chat_queue ADD COLUMN review_before_save INTEGER NOT NULL DEFAULT 0;");
+    db.exec(`CREATE TABLE IF NOT EXISTS change_reviews (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL REFERENCES runs(id),
+      diff_hash TEXT NOT NULL,
+      trigger TEXT NOT NULL,
+      source TEXT,
+      status TEXT NOT NULL,
+      verdict TEXT,
+      effective TEXT,
+      explanation TEXT,
+      evidence TEXT,
+      notes TEXT,
+      files TEXT,
+      model_id TEXT,
+      calls INTEGER NOT NULL DEFAULT 0,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      error TEXT,
+      worker_id TEXT,
+      created_at TEXT NOT NULL,
+      finished_at TEXT,
+      UNIQUE(run_id, diff_hash)
+    );`);
+    db.pragma("user_version = 14");
+  }).immediate();
+  // Milestone 12: portable chat context. Snapshots (export / new chat with import) are cached per
+  // chat state; imported context is attached to a chat's root and loaded once per request.
+  if (version < 15) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS context_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      root_id TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      status TEXT NOT NULL,
+      through_turn INTEGER NOT NULL DEFAULT 0,
+      through_turn_id TEXT,
+      pending_run_id TEXT,
+      pending_turn INTEGER,
+      summary_version INTEGER,
+      budget_tokens INTEGER NOT NULL,
+      markdown TEXT,
+      tokens INTEGER NOT NULL DEFAULT 0,
+      title TEXT,
+      model_id TEXT,
+      calls INTEGER NOT NULL DEFAULT 0,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      redactions INTEGER NOT NULL DEFAULT 0,
+      refreshed_id INTEGER,
+      error TEXT,
+      worker_id TEXT,
+      created_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS context_snapshots_key ON context_snapshots(state_key);
+    CREATE TABLE IF NOT EXISTS chat_imports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      root_id TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      covers TEXT NOT NULL,
+      markdown TEXT NOT NULL,
+      tokens INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      source_chat_id TEXT,
+      snapshot_id INTEGER,
+      pending_run_id TEXT,
+      condensed TEXT,
+      condensed_tokens INTEGER,
+      condensed_for TEXT,
+      redactions INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );`);
+    db.pragma("user_version = 15");
+  }).immediate();
+  if (version < 16) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS attachments (
+      run_id TEXT UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+      queue_id INTEGER UNIQUE REFERENCES chat_queue(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, mime_type TEXT NOT NULL, bytes BLOB NOT NULL,
+      CHECK ((run_id IS NULL) != (queue_id IS NULL))
+    )`);
+    db.pragma("user_version = 16");
   }).immediate();
 }
 
@@ -357,7 +503,7 @@ export function insertRun(
     Partial<
       Pick<
         RunRow,
-        "constraints" | "rules" | "parent_run_id" | "checkpoint_id" | "comparison_id" | "branch_label" | "handoff_kind" | "handoff_text" | "grader_id" | "start_manifest" | "connection_id" | "status" | "paused_reason" | "pause_kind"
+        "constraints" | "rules" | "parent_run_id" | "checkpoint_id" | "comparison_id" | "branch_label" | "handoff_kind" | "handoff_text" | "grader_id" | "start_manifest" | "connection_id" | "status" | "paused_reason" | "pause_kind" | "output_dir" | "chat_history" | "review_before_save"
       >
     >,
 ): void {
@@ -365,11 +511,11 @@ export function insertRun(
     `INSERT INTO runs (id, task, source_kind, source_label, source_note, model_id, provider, status, settings,
                        run_dir, baseline, workspace, route, data_policy, constraints, rules,
                        parent_run_id, checkpoint_id, comparison_id, branch_label, handoff_kind, handoff_text, grader_id, start_manifest,
-                       connection_id, paused_reason, pause_kind, created_at)
+                       connection_id, paused_reason, pause_kind, output_dir, chat_history, review_before_save, created_at)
      VALUES (@id, @task, @source_kind, @source_label, @source_note, @model_id, @provider, @status, @settings,
              @run_dir, @baseline, @workspace, @route, @data_policy, @constraints, @rules,
              @parent_run_id, @checkpoint_id, @comparison_id, @branch_label, @handoff_kind, @handoff_text, @grader_id, @start_manifest,
-             @connection_id, @paused_reason, @pause_kind, @created_at)`,
+             @connection_id, @paused_reason, @pause_kind, @output_dir, @chat_history, @review_before_save, @created_at)`,
   ).run({
     constraints: null,
     rules: null,
@@ -384,6 +530,9 @@ export function insertRun(
     connection_id: null,
     paused_reason: null,
     pause_kind: null,
+    output_dir: null,
+    chat_history: null,
+    review_before_save: 0,
     status: "queued",
     ...run,
     created_at: new Date().toISOString(),

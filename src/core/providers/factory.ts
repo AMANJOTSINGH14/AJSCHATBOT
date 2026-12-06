@@ -26,6 +26,41 @@ export interface ProviderDeps {
 export const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 
 export function createProvider(model: ModelInfo, deps: ProviderDeps): ModelProvider {
+  const provider = buildProvider(model, deps);
+  // Signing out / removing a key takes effect at once, also for a reply that is already running.
+  return deps.connection ? new ConnectionGuard(provider, deps.connection) : provider;
+}
+
+/**
+ * Before every model call, checks that the run's connection still exists and is ready (the record
+ * lives in SQLite, so a sign-out in the web app is seen by the worker immediately). If it was
+ * removed, the call is refused with an "auth" error: the run pauses and can be resumed with another
+ * connection. The removed credential is never sent again.
+ */
+class ConnectionGuard implements ModelProvider {
+  readonly provider: string;
+  readonly modelId: string;
+  constructor(
+    private readonly inner: ModelProvider,
+    private readonly conn: { record: ConnectionRecord; store: ConnectionStore },
+  ) {
+    this.provider = inner.provider;
+    this.modelId = inner.modelId;
+    if (inner.countTokens) this.countTokens = (request, options) => (this.check(), inner.countTokens!(request, options));
+  }
+  countTokens?: ModelProvider["countTokens"];
+  private check(): void {
+    const now = this.conn.store.get(this.conn.record.id);
+    if (!now) throw new ProviderError(`${this.conn.record.label} was removed (signed out / key removed), so it is no longer used. Connect again or choose another connection, then resume.`, "auth");
+    if (now.status !== "ready") throw new ProviderError(`${now.label} is ${now.status}${now.statusDetail ? `: ${now.statusDetail}` : ""}. Reconnect it, then resume.`, "auth");
+  }
+  async complete(request: ModelRequest, options?: CallOptions): Promise<ModelResponse> {
+    this.check();
+    return this.inner.complete(request, options);
+  }
+}
+
+function buildProvider(model: ModelInfo, deps: ProviderDeps): ModelProvider {
   deps.gate.assertProviderAllowed(model.provider);
   const env = deps.env ?? process.env;
   if (model.provider === "mock") {

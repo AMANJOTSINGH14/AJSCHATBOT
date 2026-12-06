@@ -1,7 +1,9 @@
+import { attachmentTokens } from "./attachments";
 import type { Constraint } from "./constraints";
 import type { RunState } from "./journal";
 import { normaliseRelPath } from "./paths";
 import { isSensitivePath, type RunSettings } from "./policy";
+import { isFileWrite } from "./tools";
 import type { Message, ToolCall, ToolResult, ToolSpec } from "./types";
 
 // The context manager. Read fitContext() first.
@@ -101,13 +103,15 @@ export function contextBudget(limits: ContextLimits, settings: Pick<RunSettings,
 /** Local, conservative token estimate (~3.5 characters per token) of the whole request. */
 export function estimateRequestTokens(messages: Message[], tools: ToolSpec[]): number {
   let chars = JSON.stringify(tools).length;
+  let mediaTokens = 0;
   for (const m of messages) {
     if (m.role === "tool") chars += m.result.output.length + 40;
     else if (m.role === "assistant") chars += m.raw ? JSON.stringify(m.raw.data).length : m.content.length + JSON.stringify(m.toolCalls).length;
     else chars += m.content.length;
+    if (m.role === "user") mediaTokens += attachmentTokens(m.attachment);
     chars += 8;
   }
-  return Math.ceil(chars / 3.5);
+  return Math.ceil(chars / 3.5) + mediaTokens;
 }
 
 export function targetOf(call: ToolCall): string {
@@ -213,12 +217,12 @@ export function buildNotes(s: RunState, input: NotesInput): string {
   const lastText = [...s.messages].reverse().find((m): m is Extract<Message, { role: "assistant" }> => m.role === "assistant" && m.content.trim().length > 0)?.content.trim();
   const filesChanged = new Map<string, string>();
   for (const a of actions) {
-    if (a.ok && (a.name === "write_file" || a.name === "edit_file")) filesChanged.set(a.target, a.name);
+    if (a.ok && isFileWrite(a.name)) filesChanged.set(a.target, a.name);
     for (const f of a.changedFiles ?? []) filesChanged.set(f, `changed by \`${a.target}\``);
   }
   const failed = actions.filter((a) => !a.ok && a.name !== "run_command");
   const tests = actions.filter((a) => a.name === "run_command");
-  const facts = actions.filter((a) => a.ok && a.name !== "run_command" && a.name !== "write_file" && a.name !== "edit_file");
+  const facts = actions.filter((a) => a.ok && a.name !== "run_command" && !isFileWrite(a.name));
   const enforced = input.ledger.filter((c) => c.enforcement === "enforced");
   const advisory = input.ledger.filter((c) => c.enforcement === "advisory");
   const ref = (a: ActionRecord) => (a.refId ? ` [${a.refId}${a.sensitive ? ", needs approval" : ""}]` : "");

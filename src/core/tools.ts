@@ -35,7 +35,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "write_file",
-    description: "Create a new file or replace a whole file.",
+    description: "Create a new file (fails if it exists; then use edit_file).",
     parameters: {
       type: "object",
       properties: {
@@ -57,6 +57,19 @@ export const TOOL_SPECS: ToolSpec[] = [
         new_text: { type: "string", description: "Replacement text." },
       },
       required: ["path", "old_text", "new_text"],
+    },
+  },
+  {
+    name: "replace_file",
+    description: "Replace a whole existing file. Needs the user's approval.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Existing file path." },
+        content: { type: "string", description: "Full new contents." },
+        reason: { type: "string", description: "Why edit_file is not enough." },
+      },
+      required: ["path", "content", "reason"],
     },
   },
   {
@@ -82,7 +95,12 @@ export const TOOL_SPECS: ToolSpec[] = [
 ];
 
 /** Tools that change files in the workspace. */
-export const MUTATING_TOOLS = new Set(["write_file", "edit_file"]);
+export const MUTATING_TOOLS = new Set(["write_file", "edit_file", "replace_file"]);
+
+/** True for every tool that writes a file (write_file, edit_file, replace_file). */
+export function isFileWrite(name: string): boolean {
+  return MUTATING_TOOLS.has(name);
+}
 
 export function findToolSpec(name: string): ToolSpec | undefined {
   return TOOL_SPECS.find((t) => t.name === name);

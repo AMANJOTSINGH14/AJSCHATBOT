@@ -38,7 +38,7 @@ export const PROVIDERS: Record<LiveProviderId, ProviderInfo> = {
       method: "chatgpt_plan",
       label: "Continue with ChatGPT",
       billing: "Uses your ChatGPT plan allowance (Go, Plus, Pro or Business), not OpenAI API billing.",
-      status: "Preview: OpenAI's documented flow for open-source and locally hosted apps. Not yet verified with a real account.",
+      status: "OpenAI's documented flow for open-source and locally hosted apps. Verified with a real ChatGPT account (chats and project runs with tool calls).",
     },
     accountNote: "Sign-in alone (identity) does not allow model use; you must also approve plan usage on OpenAI's consent screen.",
     docs: "https://developers.openai.com/siwc/token-sharing-open-source",

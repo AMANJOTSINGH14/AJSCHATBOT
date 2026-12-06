@@ -1,3 +1,4 @@
+import { HISTORY_MARKER } from "../chatContext";
 import { SESSION_MARKER } from "../contextManager";
 import { ProviderError } from "../types";
 import type { CallOptions, Message, ModelProvider, ModelRequest, ModelResponse, ToolCall, ToolResult } from "../types";
@@ -30,6 +31,8 @@ export interface MockContext {
   session: number;
   /** The harness's handoff notes when this is a resumed session. */
   handoff?: string;
+  /** The earlier messages of this chat (Milestone 10), when this is a follow-up turn. */
+  history?: string;
 }
 
 /** Either a list of steps (step N uses entry N-1) or a function that decides each step. */
@@ -72,22 +75,26 @@ export class ScriptedMockProvider implements ModelProvider {
     return {
       text: step.text ?? "",
       toolCalls,
-      usage: { inputTokens: estimateTokens(inputText), outputTokens: estimateTokens(outputText) },
+      usage: { inputTokens: estimateTokens(inputText), outputTokens: estimateTokens(outputText), inputSource: "estimate" },
     };
   }
 }
 
 function buildContext(request: ModelRequest): MockContext {
   const { messages } = request;
-  const user = messages.find((m) => m.role === "user");
+  // The chat history block is not the task: the task is the first OTHER user message.
+  const isHistory = (m: Message) => m.role === "user" && m.content.startsWith(HISTORY_MARKER);
+  const user = messages.find((m) => m.role === "user" && !isHistory(m));
+  const history = messages.find(isHistory);
   const toolResults = messages.flatMap((m) => (m.role === "tool" ? [m.result] : []));
   const toolCalls = messages.flatMap((m) => (m.role === "assistant" ? m.toolCalls : []));
   const sys = messages.find((m) => m.role === "system");
-  const users = messages.flatMap((m) => (m.role === "user" ? [m.content] : []));
+  const users = messages.flatMap((m) => (m.role === "user" && !isHistory(m) ? [m.content] : []));
   const handoff = users.find((u) => SESSION_MARKER.test(u));
   return {
     session: handoff ? Number(SESSION_MARKER.exec(handoff)![1]) : 1,
     handoff,
+    history: history && history.role === "user" ? history.content : undefined,
     step: messages.filter((m) => m.role === "assistant").length + 1,
     task: user && user.role === "user" ? user.content : "",
     system: sys && sys.role === "system" ? sys.content : "",

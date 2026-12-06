@@ -82,7 +82,7 @@ describe("Anthropic Messages API adapter (contract-tested)", () => {
     const r = await p.complete({ messages: conversation.slice(0, 3), tools: TOOL_SPECS });
     expect(r.text).toBe("Reading.");
     expect(r.toolCalls).toEqual([{ id: "toolu_1", name: "read_file", args: { path: "x" } }]);
-    expect(r.usage).toEqual({ inputTokens: 1200, outputTokens: 80 });
+    expect(r.usage).toEqual({ inputTokens: 1200, outputTokens: 80, inputSource: "provider" });
     expect(r.raw?.provider).toBe("anthropic");
 
     const next: Message[] = [
@@ -177,7 +177,7 @@ describe("OpenAI Responses API adapter (contract-tested)", () => {
     const p = openai(http);
     const r = await p.complete({ messages: conversation.slice(0, 3), tools: TOOL_SPECS });
     expect(r.toolCalls).toEqual([{ id: "call_a", name: "read_file", args: { path: "x" } }]);
-    expect(r.usage).toEqual({ inputTokens: 900, outputTokens: 40 });
+    expect(r.usage).toEqual({ inputTokens: 900, outputTokens: 40, inputSource: "provider" });
     await p.complete({
       messages: [
         ...conversation.slice(0, 3),

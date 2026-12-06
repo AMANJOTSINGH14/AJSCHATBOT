@@ -9,3 +9,6 @@ dist/
 .env.local
 coverage/
 *.log
+
+# Internal working notes (kept locally, not published)
+PROJECT_STATUS.md

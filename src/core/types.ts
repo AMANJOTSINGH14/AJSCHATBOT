@@ -28,9 +28,11 @@ export interface ProviderRaw {
   data: unknown;
 }
 
+import type { AttachmentInfo } from "./attachments";
+
 export type Message =
   | { role: "system"; content: string }
-  | { role: "user"; content: string }
+  | { role: "user"; content: string; attachment?: AttachmentInfo }
   | { role: "assistant"; content: string; toolCalls: ToolCall[]; raw?: ProviderRaw }
   | { role: "tool"; result: ToolResult };
 
@@ -51,13 +53,27 @@ export interface ToolSpec {
 }
 
 export interface ModelRequest {
+  /** Bytes for the marked user message, supplied only when calling the provider. */
+  attachmentData?: string;
   messages: Message[];
   tools: ToolSpec[];
 }
 
 export interface TokenUsage {
+  /** Input tokens of the request, as the adapter normalizes them (Claude: incl. cache reads and writes). */
   inputTokens: number;
   outputTokens: number;
+  /**
+   * Where `inputTokens` came from: the provider's own count, a local estimate (scripted mocks),
+   * or "missing" (the provider sent no count; inputTokens is then 0 but is NOT a real zero).
+   * Absent on older records.
+   */
+  inputSource?: "provider" | "estimate" | "missing";
+  /** Claude prompt caching: tokens read from / written to the cache (already included in inputTokens). */
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** OpenAI / Gemini / Groq: tokens served from the provider's cache (a subset of inputTokens). */
+  cachedTokens?: number;
 }
 
 export interface ModelResponse {

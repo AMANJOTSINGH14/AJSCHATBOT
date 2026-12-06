@@ -78,15 +78,28 @@ export interface BillingSettings {
 
 const EPOCH = "1970-01-01T00:00:00.000Z";
 
+/** Hosted mode: a person's private workspace database → the operator's (admin's) connection store. */
+const operatorStores = new WeakMap<Db, { db: Db; dataDir: string }>();
+
 export class ConnectionStore {
   readonly secrets: SecretStore;
+  private readonly db: Db;
 
   constructor(
-    private readonly db: Db,
+    db: Db,
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {
-    this.secrets = new SecretStore(dataDir);
+    // A hosted person's workspace uses the admin's connections (keys stay in the admin's store and are
+    // never shown to them); everything else in that workspace (chats, runs) stays in its own database.
+    const operator = operatorStores.get(db);
+    this.db = operator?.db ?? db;
+    this.secrets = new SecretStore(operator?.dataDir ?? dataDir);
+  }
+
+  /** Hosted mode: make `workspaceDb` read provider connections from the operator's store. */
+  static useOperatorStore(workspaceDb: Db, operator: { db: Db; dataDir: string }): void {
+    operatorStores.set(workspaceDb, operator);
   }
 
   // ---- reading ---------------------------------------------------------------

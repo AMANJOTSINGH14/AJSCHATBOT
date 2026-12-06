@@ -9,7 +9,7 @@ import { enqueueRun } from "../src/server/runService";
 import { getRun, listEvents, openDb, type Db } from "../src/store/db";
 import { listApprovals } from "../src/store/queue";
 import { startWorker, type WorkerHandle } from "../src/worker/worker";
-import { FakeSandbox, FIXTURES, rmrf, snapshot, tmpDir, waitFor } from "./helpers";
+import { FakeSandbox, FIXTURES, rmrf, snapshot, tmpDir, waitFor, emptyProject } from "./helpers";
 
 // Integration tests: HTTP API + SQLite queue + in-process worker.
 
@@ -158,12 +158,12 @@ describe("durable background runs", () => {
     process.env.HANDOFF_LAB_MOCK_DELAY_MS = "150";
     try {
       // Queued (no worker yet): cancelled immediately.
-      const q = enqueueRun(env.db, appPaths(env.dataDir), { task: "x", source: { kind: "empty" }, modelId: "mock-slow-v1" });
+      const q = enqueueRun(env.db, appPaths(env.dataDir), { task: "x", source: emptyProject(), modelId: "mock-slow-v1" });
       expect((await env.api("POST", `/api/runs/${q.runId}/cancel`)).body.result).toBe("cancelled");
       expect(status(env.db, q.runId)).toBe("cancelled");
 
       env.startWorker();
-      const r = enqueueRun(env.db, appPaths(env.dataDir), { task: "x", source: { kind: "empty" }, modelId: "mock-slow-v1" });
+      const r = enqueueRun(env.db, appPaths(env.dataDir), { task: "x", source: emptyProject(), modelId: "mock-slow-v1" });
       await waitFor(() => listEvents(env.db, r.runId).some((e) => e.type === "tool_result"), 15_000, "first tool result");
       expect((await env.api("POST", `/api/runs/${r.runId}/cancel`)).body.result).toBe("requested");
       await waitForStatus(env.db, r.runId, "cancelled");
@@ -204,7 +204,7 @@ describe("durable background runs", () => {
 
   it("fails a run that keeps crashing its worker instead of looping forever", async () => {
     const env = await makeEnv();
-    const { runId } = enqueueRun(env.db, appPaths(env.dataDir), { task: "x", source: { kind: "empty" }, modelId: "mock-explore-v1" });
+    const { runId } = enqueueRun(env.db, appPaths(env.dataDir), { task: "x", source: emptyProject(), modelId: "mock-explore-v1" });
     env.db.prepare(`UPDATE runs SET attempts = 5 WHERE id = ?`).run(runId);
     env.startWorker();
     await waitForStatus(env.db, runId, "failed");
@@ -216,9 +216,27 @@ describe("sources", () => {
   it("accepts empty folders and local folders; rejects bad paths", async () => {
     const env = await makeEnv();
     env.startWorker();
-    const empty = await env.api("POST", "/api/runs", { task: "start", source: { kind: "empty" }, modelId: "mock-explore-v1" });
+    // An empty project needs a save folder before the chat starts; none, relative, or non-empty is refused.
+    const noFolder = await env.api("POST", "/api/runs", { task: "start", source: { kind: "empty" }, modelId: "mock-explore-v1" });
+    expect(noFolder.status).toBe(400);
+    expect(noFolder.body.error).toMatch(/Choose the folder/);
+    expect((await env.api("POST", "/api/runs", { task: "x", source: { kind: "empty", outputDir: "relative/dir" }, modelId: "mock-explore-v1" })).status).toBe(400);
+    const used = tmpDir("hlab-used-");
+    fs.writeFileSync(path.join(used, "keep.txt"), "mine");
+    expect((await env.api("POST", "/api/runs", { task: "x", source: { kind: "empty", outputDir: used }, modelId: "mock-explore-v1" })).body.error).toMatch(/not empty/);
+    expect((await env.api("POST", "/api/runs", { task: "x", source: { kind: "empty", outputDir: path.join(env.dataDir, "p") }, modelId: "mock-explore-v1" })).body.error).toMatch(/data directory/);
+    rmrf(used);
+
+    const project = emptyProject();
+    expect(fs.existsSync(project.outputDir)).toBe(false);
+    const empty = await env.api("POST", "/api/runs", { task: "start", source: project, modelId: "mock-explore-v1" });
+    expect(fs.existsSync(project.outputDir)).toBe(true); // created when the chat starts
     await waitForStatus(env.db, empty.body.runId, "succeeded");
     expect((await env.api("GET", `/api/runs/${empty.body.runId}`)).body.changes.map((c: any) => c.path)).toEqual(["NOTES.md"]);
+    // The finished turn is saved into the chosen folder.
+    expect(fs.readFileSync(path.join(project.outputDir, "NOTES.md"), "utf8")).toBe(fs.readFileSync(path.join(getRun(env.db, empty.body.runId)!.workspace, "NOTES.md"), "utf8"));
+    expect(listEvents(env.db, empty.body.runId).find((e) => e.type === "saved_to_folder")?.payload).toMatchObject({ written: ["NOTES.md"], conflicts: [] });
+    rmrf(path.dirname(project.outputDir));
 
     const local = tmpDir("hlab-local-");
     try {
@@ -234,8 +252,39 @@ describe("sources", () => {
 
     expect((await env.api("POST", "/api/runs", { task: "x", source: { kind: "path", path: "relative/dir" }, modelId: "mock-explore-v1" })).status).toBe(400);
     expect((await env.api("POST", "/api/runs", { task: "x", source: { kind: "path", path: env.dataDir }, modelId: "mock-explore-v1" })).body.error).toMatch(/data directory/);
-    expect((await env.api("POST", "/api/runs", { task: "", source: { kind: "empty" }, modelId: "mock-explore-v1" })).status).toBe(400);
-    expect((await env.api("POST", "/api/runs", { task: "x", source: { kind: "empty" }, modelId: "gpt-nope" })).status).toBe(400);
+    expect((await env.api("POST", "/api/runs", { task: "", source: emptyProject(), modelId: "mock-explore-v1" })).status).toBe(400);
+    expect((await env.api("POST", "/api/runs", { task: "x", source: emptyProject(), modelId: "gpt-nope" })).status).toBe(400);
+  });
+
+  it("a Local folder or Empty-folder path that doesn't exist (or isn't a folder) is refused clearly, before and on send; no chat is created", async () => {
+    const env = await makeEnv();
+    const base = tmpDir("hlab-missing-");
+    try {
+      const file = path.join(base, "notes.txt");
+      fs.writeFileSync(file, "a file, not a folder");
+      const before = (env.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n;
+      const cases: Array<[unknown, RegExp]> = [
+        [{ kind: "path", path: path.join(base, "no-such-repo") }, /Folder not found: .*no-such-repo/],
+        [{ kind: "path", path: file }, /Folder not found: .*notes\.txt/],
+        [{ kind: "path", path: "" }, /must be absolute/],
+        [{ kind: "empty", outputDir: path.join(base, "missing-parent", "my-app") }, /parent folder does not exist: .*missing-parent/],
+        [{ kind: "empty", outputDir: file }, /Not a folder: .*notes\.txt/],
+        [{ kind: "empty", outputDir: "   " }, /Choose the folder/],
+      ];
+      for (const [source, message] of cases) {
+        // The pre-send check (what the UI shows while typing) and the send itself give the same clear reason.
+        const preview = await env.api("POST", "/api/route/preview", { task: "x", source, modelId: "mock-explore-v1" });
+        expect(preview.status, JSON.stringify(source)).toBe(400);
+        expect(preview.body.error).toMatch(message);
+        const sent = await env.api("POST", "/api/runs", { task: "x", source, modelId: "mock-explore-v1" });
+        expect(sent.status, JSON.stringify(source)).toBe(400);
+        expect(sent.body.error).toMatch(message);
+      }
+      expect((env.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n).toBe(before); // nothing half-made
+      expect(fs.existsSync(path.join(base, "missing-parent"))).toBe(false); // and no folders created
+    } finally {
+      rmrf(base);
+    }
   });
 });
 

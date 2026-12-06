@@ -10,6 +10,11 @@ export function tmpDir(prefix = "hlab-test-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+/** An "Empty folder" source with a new (not yet existing) save folder, as the app requires. */
+export function emptyProject(): { kind: "empty"; outputDir: string } {
+  return { kind: "empty", outputDir: path.join(tmpDir("hlab-project-"), "new-project") };
+}
+
 export function rmrf(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

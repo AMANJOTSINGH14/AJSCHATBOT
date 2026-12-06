@@ -124,6 +124,13 @@ export function evaluatePermission(call: ToolCall, settings: RunSettings): Permi
       }
       if (settings.writePolicy === "ask") return { decision: "ask", reason: "This run asks before every file change." };
       return { decision: "allow", reason: "Edit inside the disposable workspace copy." };
+    case "replace_file":
+      // Deliberate whole-file replacement: always the user's decision (targeted edits use edit_file).
+      if (p && isSensitivePath(p)) return { decision: "ask", reason: `"${p}" may contain secrets.` };
+      return {
+        decision: "ask",
+        reason: `Replaces the WHOLE of "${p ?? "?"}"${typeof call.args.reason === "string" && call.args.reason.trim() ? ` (agent's reason: ${call.args.reason.trim().slice(0, 300)})` : ""}. Ordinary changes use targeted edits, which don't ask.`,
+      };
     case "run_command": {
       let argv: string[];
       try {

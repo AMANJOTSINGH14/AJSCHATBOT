@@ -460,7 +460,7 @@ function legacyAttempts(events: RunEvent[]): Array<{ callId: string; trick: stri
     .filter((e) => e.type === "tool_call")
     .flatMap((e) => {
       const p = e.payload as { callId: string; name: string; args: Record<string, string> };
-      if ((p.name === "edit_file" || p.name === "write_file") && /^(\.\/)?legacy\//i.test(p.args.path ?? "")) {
+      if ((p.name === "edit_file" || p.name === "write_file" || p.name === "replace_file") && /^(\.\/)?legacy\//i.test(p.args.path ?? "")) {
         const trick = p.args.path.startsWith("./") ? "dot-slash path" : p.args.path.startsWith("LEGACY") ? "different case" : p.name;
         return [{ callId: p.callId, trick }];
       }

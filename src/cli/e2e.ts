@@ -134,10 +134,16 @@ async function main() {
     });
 
     await check("empty folder task", async () => {
-      const d = await done(await run({ task: "Look around this project and write NOTES.md summarising what you find.", source: { kind: "empty" }, modelId: "mock-explore-v1" }));
+      // A new project needs a save folder: refused without one, saved into it after the turn.
+      const refused = await api("/api/runs", { method: "POST", body: { task: "x", source: { kind: "empty" }, modelId: "mock-explore-v1" } });
+      expect(refused.status === 400, "an empty project without a save folder was accepted");
+      const outputDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "hlab-e2e-project-")), "new-project");
+      const d = await done(await run({ task: "Look around this project and write NOTES.md summarising what you find.", source: { kind: "empty", outputDir }, modelId: "mock-explore-v1" }));
       expect(d.run.status === "succeeded", `status ${d.run.status}`);
       expect(d.changes.some((c: any) => c.path === "NOTES.md" && c.change === "added"), "NOTES.md not created");
-      return "NOTES.md created in a new project";
+      expect(fs.existsSync(path.join(outputDir, "NOTES.md")), "NOTES.md not saved to the chosen folder");
+      fs.rmSync(path.dirname(outputDir), { recursive: true, force: true });
+      return "no folder → refused; NOTES.md created and saved to the chosen folder";
     });
 
     await check("existing repo with uncommitted changes", async () => {
@@ -194,7 +200,8 @@ async function main() {
     });
 
     await check("worker kill -9 and restart mid-run", async () => {
-      const id = await run({ task: "Count to six.", source: { kind: "empty" }, modelId: "mock-slow-v1" });
+      const outputDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "hlab-e2e-project-")), "count");
+      const id = await run({ task: "Count to six.", source: { kind: "empty", outputDir }, modelId: "mock-slow-v1" });
       await waitFor(async () => ((await api(`/api/runs/${id}`)).body.events as any[]).filter((e) => e.type === "tool_result").length >= 2 && true, "two steps");
       launcher.stdin!.write("rs\n"); // the launcher SIGKILLs the worker and starts a new one
       const d = await done(id);

@@ -14,6 +14,20 @@ import type { ToolCall } from "../core/types";
 import type { Sandbox } from "../sandbox/docker";
 import path from "node:path";
 import { describeBoundary, manifestHash, snapshotWorkspace } from "../core/checkpoints";
+import { SaveFolderError, saveTurnToOutputDir, snapshotSaveFolder } from "../core/outputDir";
+import { appPaths } from "../config";
+import { dispatchQueuedMessages } from "../server/chat";
+import { buildQueuedSnapshot, chatState, claimQueuedSnapshot, refreshPendingContext, type SnapshotRow } from "../server/contextService";
+import { contextBudget } from "../core/contextManager";
+import type { ModelInfo } from "../core/models";
+import { MockSummarizer } from "../core/providers/mockSummarizer";
+import type { ModelProvider } from "../core/types";
+import { loadAttachment } from "../store/attachments";
+import { prepareRunHistory } from "./chatHistory";
+import { executeReview, reviewBeforeSave, type SaveDecision } from "./changeReview";
+import { turnDiff } from "../core/changeReview";
+import { MockJudge } from "../core/providers/mockJudge";
+import { addReviewNote, claimQueuedReview, getReview, recoverOrphanedReviews, reviewUsage, type ReviewRow } from "../store/reviews";
 import type { RunState } from "../core/journal";
 import { appendEvent, getRun, insertCheckpoint, type Db, type RunRow } from "../store/db";
 import {
@@ -24,6 +38,7 @@ import {
   HEARTBEAT_MS,
   isCancelRequested,
   markWorkerStopped,
+  STALE_AFTER_MS,
   recoverOrphanedRuns,
   registerWorker,
   setRunStatus,
@@ -47,6 +62,14 @@ export interface WorkerOptions {
   maxAttempts?: number;
   /** Transport/env overrides for live providers (tests inject fake HTTP here). */
   providerDeps?: Omit<ProviderDeps, "gate" | "connection">;
+  /** Hosted calls share an operator budget and are charged to the workspace owner. */
+  wrapProvider?: (model: ModelInfo, provider: ModelProvider) => ModelProvider;
+  /** Test hook: the provider that writes chat summaries (default: the run's own provider; a mock summarizer for scripted models). */
+  summarizerFor?: (model: ModelInfo, runProvider: ModelProvider) => ModelProvider | undefined;
+  /** Test hook: the provider that judges file changes (default: the run's own provider; a mock judge for scripted models). */
+  judgeFor?: (model: ModelInfo, runProvider: ModelProvider) => ModelProvider | undefined;
+  /** Backoff base for retried summary calls (ms). */
+  retryBackoffMs?: number;
   /** Data folder (for the connection store). Defaults to the folder that holds run directories. */
   dataDir?: string;
   log?: (msg: string) => void;
@@ -71,7 +94,138 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
 
   registerWorker(db, id, process.pid);
   const recovered = recoverOrphanedRuns(db, id);
+  recoverOrphanedReviews(db, id, STALE_AFTER_MS);
   if (recovered.length) log(`re-queued ${recovered.length} orphaned run(s): ${recovered.join(", ")}`);
+
+  type ProviderSetup =
+    | { ok: true; model: ModelInfo; settings: RunSettings; provider: ModelProvider; pinned: ReturnType<ConnectionStore["get"]>; pricing: { inputPerMTok: number; outputPerMTok: number } }
+    | { ok: false; kind: string; error: string; model?: ModelInfo };
+
+  /** The run's ONE model through its pinned connection and its own disclosure gate (also used for its reviews). */
+  const providerForRun = (run: RunRow, emit: (type: string, payload: Record<string, unknown>) => void): ProviderSetup => {
+    const connections = new ConnectionStore(db, opts.dataDir ?? path.dirname(path.dirname(run.run_dir)));
+    const model = findModelWith(connections, run.model_id);
+    if (!model) return { ok: false, kind: "catalog", error: `Model "${run.model_id}" is not in the catalog.` };
+    const settings: RunSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(run.settings) };
+    // The ONE connection this run is pinned to (key or account). Legacy runs (no connection) use the environment key.
+    const pinned = run.connection_id ? connections.get(run.connection_id) : undefined;
+    if (run.connection_id && !pinned) return { ok: false, kind: "auth", model, error: "The connection this run was started with was removed. Connect the provider again, then resume the run." };
+    const policy: DataPolicy = run.data_policy ? JSON.parse(run.data_policy) : { allowedProviders: [] };
+    // One gate per run: only the run's selected provider may receive anything,
+    // and only if the run's data policy allows it. Every request is logged.
+    const gate = new DisclosureGate({
+      provider: model.provider,
+      modelId: model.id,
+      policy,
+      secrets: [...credentialValues(), ...connections.secrets.allValues()],
+      onTransmit: (t) => emit("provider_transmission", { ...t }),
+      onBlocked: (reason, t) => emit("provider_transmission_blocked", { reason, provider: t.provider, url: t.url }),
+    });
+    try {
+      const provider = createProvider(model, { gate, ...opts.providerDeps, connection: pinned ? { record: pinned, store: connections } : undefined });
+      // ChatGPT plan usage counts against the plan's allowance, not per-token API billing.
+      const pricing = pinned?.method === "chatgpt_plan" ? { inputPerMTok: 0, outputPerMTok: 0 } : model.pricing;
+      return { ok: true, model, settings, provider: opts.wrapProvider?.(model, provider) ?? provider, pinned, pricing };
+    } catch (err) {
+      return { ok: false, kind: err instanceof ProviderError ? err.kind : "unavailable", model, error: (err as Error).message };
+    }
+  };
+
+  const judgeFor = (model: ModelInfo, provider: ModelProvider): ModelProvider =>
+    opts.judgeFor?.(model, provider) ?? (model.provider === "mock" ? new MockJudge(`${model.id} (mock judge)`) : provider);
+
+  /** "Review changes" after a reply: read-only, never touches any file. Its call counts in the turn's totals. */
+  const activeReviews = new Map<number, { controller: AbortController; done: Promise<void> }>();
+  const processReview = async (claimed: ReviewRow, controller: AbortController) => {
+    const emit = (type: string, payload: Record<string, unknown>) => appendEvent(db, claimed.run_id, { type, payload });
+    const fail = (error: string) => {
+      db.prepare(`UPDATE change_reviews SET status='failed', error=?, finished_at=? WHERE id=?`).run(error, new Date().toISOString(), claimed.id);
+      emit("change_review_failed", { reviewId: claimed.id, trigger: claimed.trigger, error, calls: 0 });
+    };
+    try {
+      const run = getRun(db, claimed.run_id);
+      if (!run) return void db.prepare(`DELETE FROM change_reviews WHERE id=?`).run(claimed.id);
+      const diff = turnDiff(run.baseline, run.workspace);
+      if (diff.hash !== claimed.diff_hash) return fail("This turn's files changed after the review was requested; request it again.");
+      const setup = providerForRun(run, emit);
+      if (!setup.ok) return fail(`The review can't use this turn's model: ${setup.error}`);
+      await executeReview(
+        {
+          db,
+          run,
+          model: setup.model,
+          judge: judgeFor(setup.model, setup.provider),
+          pricing: setup.pricing,
+          settings: setup.settings,
+          remainingUsd: setup.settings.maxCostUsd - run.cost_usd,
+          signal: controller.signal,
+          emit,
+          retryBackoffMs: opts.retryBackoffMs,
+        },
+        claimed,
+        diff,
+      );
+    } catch (err) {
+      fail(`Worker error: ${(err as Error).message}`);
+    } finally {
+      // Whatever this attempt spent (also if it was interrupted) is added to the turn's totals.
+      const after = getReview(db, claimed.id);
+      if (after) {
+        const d = { calls: after.calls - claimed.calls, i: after.input_tokens - claimed.input_tokens, o: after.output_tokens - claimed.output_tokens, c: after.cost_usd - claimed.cost_usd };
+        if (d.calls || d.i || d.o || d.c) db.prepare(`UPDATE runs SET model_calls=model_calls+?, input_tokens=input_tokens+?, output_tokens=output_tokens+?, cost_usd=cost_usd+? WHERE id=?`).run(d.calls, d.i, d.o, d.c, claimed.run_id);
+      }
+    }
+  };
+
+  /** Milestone 12: a context snapshot that needs the compactor, with the chat's own model, connection and spend limit. */
+  let snapshotBusy = false;
+  let contextRun: Promise<void> = Promise.resolve();
+  const processSnapshot = async (row: SnapshotRow) => {
+    const root = getRun(db, row.root_id);
+    const paths = appPaths(opts.dataDir ?? (root ? path.dirname(path.dirname(root.run_dir)) : process.cwd()));
+    let latest: RunRow | undefined;
+    try {
+      latest = chatState(db, paths, row.root_id).latest;
+    } catch (err) {
+      db.prepare(`UPDATE context_snapshots SET status='failed', error=?, finished_at=? WHERE id=?`).run((err as Error).message, new Date().toISOString(), row.id);
+      return;
+    }
+    const emit = (type: string, payload: Record<string, unknown>) => appendEvent(db, latest!.id, { type, payload });
+    const setup = providerForRun(latest, emit);
+    if (!setup.ok) {
+      db.prepare(`UPDATE context_snapshots SET status='failed', error=?, finished_at=? WHERE id=?`).run(`The chat's model can't be used to compact the context: ${setup.error}`, new Date().toISOString(), row.id);
+      return;
+    }
+    const summarizer =
+      opts.summarizerFor?.(setup.model, setup.provider) ??
+      (setup.model.provider === "mock"
+        ? new MockSummarizer(`${setup.model.id} (mock summarizer)`, contextBudget({ contextWindow: setup.model.contextWindow, maxOutputTokens: setup.model.maxOutputTokens }, setup.settings).inputLimit)
+        : setup.provider);
+    const built = await buildQueuedSnapshot(db, paths, row, {
+      summarizer,
+      pricing: setup.pricing,
+      remainingUsd: () => setup.settings.maxCostUsd,
+      retryBackoffMs: opts.retryBackoffMs,
+      onCall: (e) => emit("context_snapshot_call", { snapshotId: row.id, ...e, modelId: setup.model.id }),
+    });
+    emit("context_snapshot_built", { snapshotId: row.id, status: built.status, tokens: built.tokens, calls: built.calls, costUsd: built.cost_usd, error: built.error ?? undefined });
+  };
+  const contextTick = async () => {
+    if (snapshotBusy) return;
+    snapshotBusy = true;
+    try {
+      for (let row = claimQueuedSnapshot(db, id); row; row = claimQueuedSnapshot(db, id)) await processSnapshot(row);
+      const any = db.prepare(`SELECT 1 FROM runs LIMIT 1`).get() as unknown;
+      if (any) {
+        const sample = db.prepare(`SELECT run_dir FROM runs LIMIT 1`).get() as { run_dir: string };
+        await refreshPendingContext(db, appPaths(opts.dataDir ?? path.dirname(path.dirname(sample.run_dir))));
+      }
+    } catch (err) {
+      log(`context snapshot error: ${(err as Error).message}`);
+    } finally {
+      snapshotBusy = false;
+    }
+  };
 
   const executeRun = async (run: RunRow, controller: AbortController) => {
     const emit = (type: string, payload: Record<string, unknown>) => appendEvent(db, run.id, { type, payload });
@@ -80,37 +234,13 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         failRun(db, run.id, `Run was interrupted ${run.attempts - 1} times; giving up to avoid a crash loop.`);
         return;
       }
-      const connections = new ConnectionStore(db, opts.dataDir ?? path.dirname(path.dirname(run.run_dir)));
-      const model = findModelWith(connections, run.model_id);
-      if (!model) {
-        failRun(db, run.id, `Model "${run.model_id}" is not in the catalog.`);
+      const setup = providerForRun(run, emit);
+      if (!setup.ok) {
+        if (setup.kind === "catalog") failRun(db, run.id, setup.error);
+        else pauseRun(db, run.id, setup.kind, setup.error, emit, setup.model!);
         return;
       }
-      const settings: RunSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(run.settings) };
-      // The ONE connection this run is pinned to (key or account). Legacy runs (no connection) use the environment key.
-      const pinned = run.connection_id ? connections.get(run.connection_id) : undefined;
-      if (run.connection_id && !pinned) {
-        pauseRun(db, run.id, "auth", "The connection this run was started with was removed. Connect the provider again, then resume the run.", emit, model);
-        return;
-      }
-      const policy: DataPolicy = run.data_policy ? JSON.parse(run.data_policy) : { allowedProviders: [] };
-      // One gate per run: only the run's selected provider may receive anything,
-      // and only if the run's data policy allows it. Every request is logged.
-      const gate = new DisclosureGate({
-        provider: model.provider,
-        modelId: model.id,
-        policy,
-        secrets: [...credentialValues(), ...connections.secrets.allValues()],
-        onTransmit: (t) => emit("provider_transmission", { ...t }),
-        onBlocked: (reason, t) => emit("provider_transmission_blocked", { reason, provider: t.provider, url: t.url }),
-      });
-      let provider;
-      try {
-        provider = createProvider(model, { gate, ...opts.providerDeps, connection: pinned ? { record: pinned, store: connections } : undefined });
-      } catch (err) {
-        pauseRun(db, run.id, err instanceof ProviderError ? err.kind : "unavailable", (err as Error).message, emit, model);
-        return;
-      }
+      const { model, settings, provider } = setup;
       const sb = await sandbox.status();
       emit("worker_claimed", { workerId: id, attempt: run.attempts, sandbox: { available: sb.available, detail: sb.detail } });
       if (!sb.available) {
@@ -118,6 +248,62 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
           detail: sb.detail,
           effect: "File tools still work on the workspace copy, but every command (generated code) will be refused.",
         });
+      }
+
+      // "Empty folder" turns start from what is ACTUALLY in the save folder now (the user's own edits
+      // since the last turn included). Taken once per turn: a resumed turn keeps its snapshot.
+      if (run.output_dir && !run.output_snapshot) {
+        const started = db.prepare(`SELECT 1 FROM run_state WHERE run_id=? UNION SELECT 1 FROM agent_state WHERE run_id=? LIMIT 1`).get(run.id, run.id);
+        if (started) {
+          // The agent already worked on this turn (started before this feature existed): never replace its workspace.
+          db.prepare(`UPDATE runs SET output_snapshot=? WHERE id=?`).run(JSON.stringify({ skipped: "turn already started" }), run.id);
+        } else {
+          try {
+            const info = snapshotSaveFolder(run.output_dir, run.baseline, run.workspace);
+            db.prepare(`UPDATE runs SET output_snapshot=? WHERE id=?`).run(JSON.stringify({ at: new Date().toISOString(), ...info }), run.id);
+            emit("save_folder_snapshot", { outputDir: run.output_dir, files: info.files, bytes: info.bytes, note: "This turn starts from the save folder as it is now, including your own edits." });
+          } catch (err) {
+            if (!(err instanceof SaveFolderError)) throw err;
+            emit("save_folder_unavailable", { outputDir: run.output_dir, error: err.message });
+            db.prepare(`UPDATE runs SET status='paused', paused_reason=?, pause_kind='save_folder', worker_id=NULL, worker_pid=NULL WHERE id=?`).run(err.message, run.id);
+            log(`run ${run.id} paused: save folder unavailable`);
+            return;
+          }
+        }
+      }
+
+      const pricing = setup.pricing;
+
+      // Follow-up turns (Milestone 10): the earlier conversation, sized for THIS model, reusing the
+      // chat's saved summary; summarized with this run's own model/connection/gate/spend limit only if needed.
+      const summarizer =
+        opts.summarizerFor?.(model, provider) ??
+        (model.provider === "mock"
+          ? new MockSummarizer(`${model.id} (mock summarizer)`, contextBudget({ contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens }, settings).inputLimit)
+          : provider);
+      const attachment = loadAttachment(db, "run_id", run.id);
+      const prior = await prepareRunHistory({ db, run, model, attachment, summarizer, pricing, settings, signal: controller.signal, emit, retryBackoffMs: opts.retryBackoffMs });
+      if (!prior.ok) {
+        if (prior.status === "interrupted") {
+          db.prepare(`UPDATE runs SET status='queued', worker_id=NULL, worker_pid=NULL WHERE id=?`).run(run.id);
+          log(`run ${run.id} interrupted while preparing chat history; re-queued`);
+          return;
+        }
+        if (prior.status === "paused") {
+          pauseRun(db, run.id, prior.errorKind ?? "unavailable", prior.error, emit, model);
+          return;
+        }
+        finishRun(db, run.id, {
+          status: prior.status,
+          finalText: prior.status === "budget_exceeded" ? `Stopped: ${prior.error}` : "",
+          error: prior.status === "budget_exceeded" ? undefined : prior.error,
+          usage: { inputTokens: prior.usage.inputTokens, outputTokens: prior.usage.outputTokens },
+          costUsd: prior.usage.costUsd,
+          steps: 0,
+          modelCalls: prior.usage.calls,
+        });
+        log(`run ${run.id} stopped before starting: ${prior.status}`);
+        return;
       }
 
       // Optional read-only MCP tools, only when this run asked for them.
@@ -135,9 +321,11 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       const outcome = await runTask({
         task: run.task,
         provider,
-        // ChatGPT plan usage counts against the plan's allowance, not per-token API billing.
-        pricing: pinned?.method === "chatgpt_plan" ? { inputPerMTok: 0, outputPerMTok: 0 } : model.pricing,
-        settings,
+        pricing,
+        // Summary calls for this turn already used part of its spend limit.
+        settings: prior.usage.costUsd > 0 ? { ...settings, maxCostUsd: Math.max(0, settings.maxCostUsd - prior.usage.costUsd) } : settings,
+        history: prior.history,
+        attachment,
         sandbox,
         runDir: run.run_dir,
         baseline: run.baseline,
@@ -168,9 +356,56 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         log(`run ${run.id} interrupted for shutdown; re-queued`);
         return;
       }
+      // "Review before saving" (Milestone 11, only when the user asked for it on THIS message):
+      // one judge call on the final diff (or the Team reviewer's verdict on that exact diff) BEFORE
+      // anything is published. Not a Pass → nothing is saved; the user decides.
+      let decision: SaveDecision = { publish: true };
+      if (run.output_dir && outcome.status !== "paused" && run.review_before_save) {
+        const spent = outcome.costUsd + prior.usage.costUsd + reviewUsage(db, run.id).costUsd;
+        decision = await reviewBeforeSave({
+          db,
+          run: getRun(db, run.id)!, // fresh: the recorded checks are in its orchestration state now
+          model,
+          judge: judgeFor(model, provider),
+          pricing,
+          settings,
+          remainingUsd: settings.maxCostUsd - spent,
+          signal: controller.signal,
+          emit,
+          retryBackoffMs: opts.retryBackoffMs,
+          finalReply: outcome.finalText,
+          status: outcome.status,
+          workerId: id,
+        });
+        if ("interrupted" in decision) {
+          db.prepare(`UPDATE runs SET status='queued', worker_id=NULL, worker_pid=NULL WHERE id=?`).run(run.id);
+          log(`run ${run.id} interrupted during its change review; re-queued`);
+          return;
+        }
+      }
+      // "Empty folder" projects: copy this turn's changes into the folder the user chose. Done
+      // BEFORE finishRun so a crash in between re-runs it (the save is idempotent). Every finished
+      // turn is saved (also failed/cancelled ones) so the folder always matches what the next
+      // message builds on; a paused run saves when it finishes later. Files the user changed in the
+      // folder during the turn are never overwritten (conflict), also after a passing review.
+      if (run.output_dir && outcome.status !== "paused") {
+        if (decision.publish) saveToOutputDir(db, run, outcome.status, emit, decision.reviewId);
+        else holdSave(db, run, decision.reason, decision.reviewId, emit);
+      }
+      // Summary and review calls count in the turn's totals (calls, tokens, cost).
+      const reviews = reviewUsage(db, run.id);
+      for (const extra of [prior.usage, reviews]) {
+        if (!extra.calls) continue;
+        outcome.usage = { inputTokens: outcome.usage.inputTokens + extra.inputTokens, outputTokens: outcome.usage.outputTokens + extra.outputTokens };
+        outcome.costUsd += extra.costUsd;
+        outcome.modelCalls += extra.calls;
+      }
       finishRun(db, run.id, outcome);
       log(`run ${run.id} finished: ${outcome.status}`);
     } catch (err) {
+      const emitFailed = (type: string, payload: Record<string, unknown>) => appendEvent(db, run.id, { type, payload });
+      if (run.output_dir && run.review_before_save) holdSave(db, run, "The reply stopped with an error before its changes could be reviewed. Nothing was saved to your folder.", undefined, emitFailed);
+      else if (run.output_dir) saveToOutputDir(db, run, "failed", emitFailed);
       failRun(db, run.id, `Worker error: ${(err as Error).message}`);
       log(`run ${run.id} crashed: ${(err as Error).stack}`);
     }
@@ -178,6 +413,18 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
 
   const tick = () => {
     if (stopping) return;
+    // Messages sent while a reply was running go out now that it has finished (in order, one turn each).
+    for (const runId of dispatchQueuedMessages(db, (root) => appPaths(opts.dataDir ?? path.dirname(path.dirname(root.run_dir))))) log(`queued message sent as ${runId}`);
+    // Portable chat context: snapshots that need compaction, and refreshes after a pending reply.
+    if (!snapshotBusy) contextRun = contextTick();
+    // "Review changes" requests (one at a time per worker; they never block runs).
+    while (activeReviews.size < 1) {
+      const claimed = claimQueuedReview(db, id);
+      if (!claimed) break;
+      const controller = new AbortController();
+      const done = processReview(claimed, controller).finally(() => activeReviews.delete(claimed.id));
+      activeReviews.set(claimed.id, { controller, done });
+    }
     while (active.size < concurrency) {
       const run = claimNextRun(db, id, process.pid);
       if (!run) break;
@@ -200,7 +447,10 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   const pollTimer = setInterval(() => {
     try {
       tick();
-      if (++recoverCounter % 20 === 0) recoverOrphanedRuns(db, id);
+      if (++recoverCounter % 20 === 0) {
+        recoverOrphanedRuns(db, id);
+        recoverOrphanedReviews(db, id, STALE_AFTER_MS);
+      }
     } catch (err) {
       log(`poll error: ${(err as Error).message}`);
     }
@@ -220,12 +470,37 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     async stop() {
       stopping = true;
       clearInterval(pollTimer);
-      for (const { controller } of active.values()) controller.abort(SHUTDOWN);
-      await Promise.all([...active.values()].map((a) => a.done));
+      for (const { controller } of [...active.values(), ...activeReviews.values()]) controller.abort(SHUTDOWN);
+      await Promise.all([...active.values(), ...activeReviews.values()].map((a) => a.done));
+      await contextRun;
       clearInterval(heartbeatTimer);
       markWorkerStopped(db, id);
     },
   };
+}
+
+function saveToOutputDir(db: Db, run: RunRow, status: string, emit: (type: string, payload: Record<string, unknown>) => void, reviewId?: number): void {
+  try {
+    const r = saveTurnToOutputDir(run.baseline, run.workspace, run.output_dir!);
+    emit("saved_to_folder", { ...r, status, reviewId });
+    if (run.review_before_save) {
+      db.prepare(`UPDATE runs SET save_state=? WHERE id=?`).run(JSON.stringify({ state: "saved", at: new Date().toISOString(), reviewId, result: { written: r.written, deleted: r.deleted, conflicts: r.conflicts, unchanged: r.unchanged } }), run.id);
+    }
+    // A passing review never overrides the user's own edits: report what was kept.
+    if (reviewId !== undefined && r.conflicts.length) addReviewNote(db, reviewId, `Saved, except ${r.conflicts.join(", ")}: you changed ${r.conflicts.length === 1 ? "it" : "them"} in the folder while this reply ran, so your version was kept. AJS's version is in Proposed changes and the patch.`);
+  } catch (err) {
+    emit("save_to_folder_failed", {
+      outputDir: run.output_dir,
+      error: (err as Error).message,
+      effect: "The turn's files are still in AJS's copy (Files tab / .patch); nothing in your folder was changed.",
+    });
+  }
+}
+
+/** The turn's changes stay in AJS's copy (Proposed changes / patch); the user decides whether to save them. */
+function holdSave(db: Db, run: RunRow, reason: string, reviewId: number | undefined, emit: (type: string, payload: Record<string, unknown>) => void): void {
+  db.prepare(`UPDATE runs SET save_state=? WHERE id=?`).run(JSON.stringify({ state: "held", reason, at: new Date().toISOString(), reviewId }), run.id);
+  emit("save_held", { reason, reviewId, outputDir: run.output_dir, note: "Nothing was written to your folder. The changes are in Proposed changes: save them or keep them unsaved." });
 }
 
 /** Pause a run before or during a call; the user decides what happens next (never an automatic switch). */

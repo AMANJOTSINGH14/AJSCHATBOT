@@ -1,11 +1,15 @@
-import { chatHistory, listChats, sendFollowUp } from "./chat";
+import { cancelQueued, chatHistory, deleteChat, listChats, listQueue, postMessage } from "./chat";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppPaths } from "../config";
 import { APPROVED_COMMANDS, DEFAULT_SETTINGS } from "../core/policy";
 import { loadRoutingConfig, RoutingError } from "../core/router";
-import { buildPatch, diffWorkspace } from "../core/workspace";
+import { buildPatch, diffWorkspace, sha256 } from "../core/workspace";
+import { keepChangesUnsaved, NotFound, requestReview, reviewsForView, saveHeldChanges } from "./reviewService";
+import { saveStateOf } from "../store/reviews";
+import { turnFiles, zipFolder } from "./turnFiles";
+import { getSnapshot, importIntoChat, importView, NotFound as ContextNotFound, prepareImport, removeImport, requestSnapshot } from "./contextService";
 import type { Sandbox } from "../sandbox/docker";
 import { currentVersions } from "../eval/tasks";
 import { benchmarkSummaries, getRun, listCheckpoints, listComparisons, listEvents, listRuns, type Db } from "../store/db";
@@ -30,6 +34,7 @@ export interface AppOptions {
 
 export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: string, options: AppOptions = {}): express.Express {
   const app = express();
+  app.post(["/api/runs", "/api/runs/:id/messages"], express.json({ limit: "7mb" }));
   app.use(express.json({ limit: "1mb" }));
   const connections = new ConnectionStore(db, paths.dataDir, options.env);
   const oauth = new OAuthFlows({ store: connections, fetch: options.authFetch, env: options.env });
@@ -136,10 +141,15 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     }
   });
 
+  /**
+   * Sign out (account) / remove a key: the stored credential is deleted at once. Replies pinned to it
+   * stop using it before their next model call (they pause and can resume with another connection).
+   */
   app.delete("/api/connections/:id", (req, res) => {
     try {
+      const affected = (db.prepare(`SELECT COUNT(*) AS n FROM runs WHERE connection_id = ? AND status IN ('queued','running','awaiting_approval','paused')`).get(req.params.id) as { n: number }).n;
       connections.remove(req.params.id);
-      res.json({ ok: true });
+      res.json({ ok: true, affectedRuns: affected });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -163,6 +173,7 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
         const mc = connectionForModel(connections, m);
         return { ...m, available: mc.available, reason: mc.reason, billing: mc.billing, billingBlocked: mc.billingBlocked, connectionLabel: mc.connection?.label };
       }),
+      attachmentsEnabled: true,
       billingSettings: connections.billingSettings(),
       routing: { defaultModel: routing.defaultModel, defaultAllowedProviders: routing.defaultAllowedProviders },
       defaults: DEFAULT_SETTINGS,
@@ -180,7 +191,9 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
   app.get("/api/chats", (_req, res) => res.json(listChats(db)));
   app.post("/api/runs/:id/messages", (req, res) => {
     try {
-      res.status(201).json(sendFollowUp(db, paths, req.params.id, req.body?.message, req.body?.modelId));
+      // Sent now if the latest reply is finished; otherwise queued until it is.
+      const r = postMessage(db, paths, req.params.id, req.body?.message, req.body?.modelId, req.body?.reviewBeforeSave === true, req.body?.attachment);
+      res.status(r.queued ? 202 : 201).json(r);
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -192,8 +205,8 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
 
   app.post("/api/runs", (req, res) => {
     try {
-      const { task, source, modelId, settings, dataPolicy, rules } = req.body ?? {};
-      const started = enqueueRun(db, paths, { task, source: source ?? { kind: "empty" }, modelId: String(modelId || "auto"), settings, dataPolicy, rules });
+      const { task, source, modelId, settings, dataPolicy, rules, reviewBeforeSave, importedContext } = req.body ?? {};
+      const started = enqueueRun(db, paths, { task, source: source ?? { kind: "empty" }, modelId: String(modelId || "auto"), settings, dataPolicy, rules, reviewBeforeSave: reviewBeforeSave === true, attachment: req.body?.attachment, importedContext: importedContext ?? undefined });
       res.status(201).json({ runId: started.runId, route: started.route });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -204,7 +217,7 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
   app.post("/api/route/preview", (req, res) => {
     try {
       const { task, source, modelId, settings, dataPolicy, rules } = req.body ?? {};
-      const { decision, policy, constraints, connection } = planRoute(db, paths, { task, source: source ?? { kind: "empty" }, modelId: String(modelId || "auto"), settings, dataPolicy, rules });
+      const { decision, policy, constraints, connection } = planRoute(db, paths, { task, source: source ?? { kind: "empty" }, modelId: String(modelId || "auto"), settings, dataPolicy, rules }, undefined, req.body?.attachmentInfo);
       res.json({ route: decision, policy, constraints, connection });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message, candidates: err instanceof RoutingError ? err.candidates : undefined });
@@ -233,12 +246,20 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     const run = getRun(db, req.params.id);
     if (!run) return res.status(404).json({ error: "Run not found" });
     const afterSeq = Number(req.query.afterSeq ?? 0) || 0;
+    const changes = diffWorkspace(run.baseline, run.workspace);
     res.json({
       run,
       turns: chatHistory(db, run.id),
+      queue: listQueue(db, run.id),
       events: listEvents(db, run.id, afterSeq),
       approvals: listApprovals(db, run.id),
-      changes: diffWorkspace(run.baseline, run.workspace).map(({ before: _b, after: _a, ...c }) => c),
+      changes: changes.map(({ before: _b, after: _a, ...c }) => c),
+      // Milestone 11: reviews of this turn's changes; a review applies to the diff whose hash it carries.
+      diffHash: changes.length ? sha256(buildPatch(changes)) : null,
+      reviews: reviewsForView(db, run.id),
+      saveState: saveStateOf(run),
+      // Milestone 12: context imported into this chat (loaded as background), if any.
+      importedContext: importView(db, run.id),
     });
   });
 
@@ -249,6 +270,116 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     res.setHeader("Content-Type", "text/x-diff; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${run.id}.patch"`);
     res.send(buildPatch(diffWorkspace(run.baseline, run.workspace)));
+  });
+
+  /** "Review changes": read-only LLM review of this turn's diff (made by the worker; reused when this exact diff was reviewed). */
+  app.post("/api/runs/:id/review", (req, res) => {
+    try {
+      const r = requestReview(db, req.params.id);
+      res.status(r.started ? 202 : 200).json(r);
+    } catch (err) {
+      res.status(err instanceof NotFound ? 404 : 400).json({ error: (err as Error).message });
+    }
+  });
+
+  /** Held changes (review not passed / not completed): save them now (conflict-checked), or keep them unsaved. */
+  app.post("/api/runs/:id/save-changes", (req, res) => {
+    try {
+      res.json(saveHeldChanges(db, req.params.id));
+    } catch (err) {
+      res.status(err instanceof NotFound ? 404 : 409).json({ error: (err as Error).message });
+    }
+  });
+  app.post("/api/runs/:id/keep-unsaved", (req, res) => {
+    try {
+      keepChangesUnsaved(db, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(err instanceof NotFound ? 404 : 409).json({ error: (err as Error).message });
+    }
+  });
+
+  // ---- Portable chat context (Milestone 12) ----
+  const contextError = (res: express.Response, err: unknown) => res.status(err instanceof ContextNotFound ? 404 : 400).json({ error: (err as Error).message });
+  const snapshotView = (s: NonNullable<ReturnType<typeof getSnapshot>>) => ({ ...s, state_key: undefined });
+
+  /** Export context / New chat with import: the chat's snapshot as of now (reused when unchanged; 202 while the worker compacts it). */
+  app.post("/api/chats/:id/context-snapshot", async (req, res) => {
+    try {
+      const r = await requestSnapshot(db, paths, req.params.id);
+      res.status(r.snapshot.status === "ready" ? 200 : 202).json({ snapshot: snapshotView(r.snapshot), reused: r.reused });
+    } catch (err) {
+      contextError(res, err);
+    }
+  });
+  app.get("/api/context-snapshots/:sid", (req, res) => {
+    const s = getSnapshot(db, Number(req.params.sid));
+    if (!s) return res.status(404).json({ error: "Snapshot not found." });
+    res.json({ snapshot: snapshotView(s) });
+  });
+  app.get("/api/context-snapshots/:sid/download", (req, res) => {
+    const s = getSnapshot(db, Number(req.params.sid));
+    if (!s || s.status !== "ready" || !s.markdown) return res.status(404).json({ error: "Snapshot not ready." });
+    const name = (s.title ?? "chat").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40).toLowerCase() || "chat";
+    res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="ajs-context-${name}-${s.created_at.slice(0, 10)}.md"`);
+    res.send(s.markdown);
+  });
+  /** Import context: preview a chosen file (nothing is stored). */
+  app.post("/api/context/preview", (req, res) => {
+    try {
+      const p = prepareImport(db, paths, { markdown: req.body?.markdown, snapshotId: req.body?.snapshotId });
+      res.json({ title: p.title, covers: p.covers, tokens: p.tokens, redactions: p.redactions, source: p.source, markdown: p.markdown });
+    } catch (err) {
+      contextError(res, err);
+    }
+  });
+  /** Import context into an existing chat (its messages and your draft are untouched). */
+  app.post("/api/chats/:id/context", (req, res) => {
+    try {
+      const imp = importIntoChat(db, paths, req.params.id, { markdown: req.body?.markdown, snapshotId: req.body?.snapshotId });
+      res.status(201).json({ title: imp.title, covers: imp.covers, tokens: imp.tokens, redactions: imp.redactions });
+    } catch (err) {
+      contextError(res, err);
+    }
+  });
+  app.delete("/api/chats/:id/context", (req, res) => {
+    try {
+      res.json({ removed: removeImport(db, req.params.id) });
+    } catch (err) {
+      contextError(res, err);
+    }
+  });
+
+  /** A finished turn's changed files (with the hashes needed to save them safely into a folder on the person's own computer). */
+  app.get("/api/runs/:id/turn-files", (req, res) => {
+    const run = getRun(db, req.params.id);
+    if (!run) return res.status(404).json({ error: "Run not found" });
+    res.json(turnFiles(run.baseline, run.workspace));
+  });
+
+  /** The whole project as it is after this turn, as a .zip (for browsers that can't write into a folder). */
+  app.get("/api/runs/:id/project.zip", (req, res) => {
+    const run = getRun(db, req.params.id);
+    if (!run) return res.status(404).json({ error: "Run not found" });
+    const name = (path.basename(run.output_dir ?? "") || "project").replace(/[^A-Za-z0-9._-]+/g, "-");
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${name}.zip"`);
+    res.send(zipFolder(run.workspace, name));
+  });
+
+  /** Delete a whole chat permanently (any of its turn ids). Refused while a reply is running. */
+  app.delete("/api/chats/:id", (req, res) => {
+    try {
+      res.json(deleteChat(db, paths, req.params.id));
+    } catch (err) {
+      const message = (err as Error).message;
+      res.status(/not found/i.test(message) ? 404 : 409).json({ error: message });
+    }
+  });
+
+  app.delete("/api/queue/:queueId", (req, res) => {
+    res.json({ cancelled: cancelQueued(db, Number(req.params.queueId)) });
   });
 
   app.post("/api/runs/:id/cancel", (req, res) => {

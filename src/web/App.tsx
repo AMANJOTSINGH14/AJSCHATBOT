@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChatAnswer, Composer, Icon, Mark, SettingsDialog, type SettingsTab } from "./ChatUI";
+import { AttachmentPicker, attachmentPrompt, encodeAttachment, type DraftAttachment } from "./AttachmentPicker";
+import { supportsAttachments } from "../core/attachments";
+import { account, logout, restricted, signedOut } from "./hostedAccount";
+import { canPickFolder, folderPermission, isEmptyFolder, loadFolder, pickFolder, readFolder, saveFolder, writeTurnFiles, type FolderSaveResult, type TurnFile } from "./localFolders";
 import { BenchmarksView } from "./Benchmarks";
 import { ConnectionPausedCard, SettingsView } from "./Connections";
+import { contextWindowView, SOURCE_LABEL } from "./contextWindow";
 import { CompareDialog, CompareView } from "./Compare";
 
 // AJS UI (Milestone 3). All state lives on the server; closing this tab
@@ -79,8 +84,11 @@ interface ConstraintReport {
   advisory: Array<{ id: string; text: string }>;
 }
 interface Config {
+  attachmentsEnabled?: boolean;
   fixtures: string[];
   models: ModelOption[];
+  /** Hosted people: the models the admin gave this person (absent = everything connected). */
+  allowedModels?: string[];
   routing: { defaultModel: string; defaultAllowedProviders: LiveProvider[] };
   defaults: Settings;
   approvedCommands: string[];
@@ -138,6 +146,8 @@ export interface RunRow {
   comparison_id?: string | null;
   branch_label?: string | null;
   handoff_kind?: string | null;
+  output_dir?: string | null;
+  review_before_save?: number;
   created_at: string;
 }
 export interface CheckResult {
@@ -186,6 +196,8 @@ interface FileChange {
   patch: string;
 }
 interface ChatTurn {
+  attachment_type?: string | null;
+  attachment_name?: string | null;
   id: string;
   message: string;
   final_text: string | null;
@@ -204,6 +216,63 @@ interface RunDetail {
   events: EventRow[];
   approvals: Approval[];
   changes: FileChange[];
+  /** Messages you sent while a reply was still running (waiting), or that couldn't be sent (failed). */
+  queue?: QueuedMessage[];
+  /** Milestone 11: hash of the current diff, reviews of this turn, and a save decision that may be waiting. */
+  diffHash?: string | null;
+  reviews?: ChangeReview[];
+  saveState?: SaveState | null;
+  /** Milestone 12: context imported into this chat (loaded as background). */
+  importedContext?: ImportedContextView | null;
+}
+interface ImportedContextView { title: string; covers: string; tokens: number; source: "file" | "chat"; pending: boolean; condensedTokens: number | null; redactions: number }
+/** Context attached to the NEXT new chat (before it exists): a snapshot of another chat, or a chosen file. */
+export interface PendingImport { snapshotId?: number; markdown?: string; title: string; covers: string; tokens: number; pending?: boolean; redactions?: number }
+interface SnapshotView { id: number; status: "queued" | "running" | "ready" | "failed"; through_turn: number; pending_turn: number | null; tokens: number; budget_tokens: number; title: string | null; calls: number; cost_usd: number; error: string | null; refreshed_id: number | null; markdown: string | null }
+const PENDING_IMPORT_KEY = account ? `ajs.pendingImport.${account.id}` : "ajs.pendingImport";
+function readPendingImport(): PendingImport | null {
+  try { const v = (account ? sessionStorage : localStorage).getItem(PENDING_IMPORT_KEY); return v ? JSON.parse(v) as PendingImport : null; } catch { return null; }
+}
+function writePendingImport(v: PendingImport | null) {
+  try { const storage = account ? sessionStorage : localStorage; if (v) storage.setItem(PENDING_IMPORT_KEY, JSON.stringify(v)); else storage.removeItem(PENDING_IMPORT_KEY); } catch { /* the import still applies until the page is reloaded */ }
+}
+const coversLabel = (s: { through_turn: number; pending_turn: number | null }) => `${s.through_turn ? `messages 1–${s.through_turn}` : "no completed messages"}${s.pending_turn ? ` + message ${s.pending_turn} (reply pending)` : ""}`;
+/** Ask for the chat's snapshot and wait while the worker compacts it (zero calls when it fits or is unchanged). */
+async function currentSnapshot(chatId: string): Promise<{ snapshot: SnapshotView; reused: boolean }> {
+  let r = await api<{ snapshot: SnapshotView; reused: boolean }>(`/api/chats/${encodeURIComponent(chatId)}/context-snapshot`, { method: "POST" });
+  for (let i = 0; i < 600 && (r.snapshot.status === "queued" || r.snapshot.status === "running"); i++) {
+    await new Promise((res) => setTimeout(res, 700));
+    r = { ...r, ...(await api<{ snapshot: SnapshotView }>(`/api/context-snapshots/${r.snapshot.id}`)) };
+  }
+  if (r.snapshot.status !== "ready") throw new Error(r.snapshot.error ?? "The context could not be prepared.");
+  return r;
+}
+interface QueuedMessage { attachment_name?: string | null; id: number; message: string; model_id: string | null; status: "waiting" | "failed"; error: string | null; review_before_save?: number }
+export interface ChangeReview {
+  id: number;
+  diff_hash: string;
+  trigger: "before_save" | "after_reply";
+  source: "judge" | "team_reviewer" | null;
+  status: "queued" | "running" | "done" | "failed";
+  verdict: "pass" | "fail" | "uncertain" | null;
+  effective: "pass" | "fail" | "uncertain" | null;
+  explanation: string | null;
+  evidence: Array<{ file?: string; note: string }>;
+  notes: string[];
+  files: Array<{ path: string; change: string }>;
+  model_id: string | null;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  error: string | null;
+}
+interface SaveState {
+  state: "held" | "saved" | "not_saved";
+  reason?: string;
+  reviewId?: number;
+  delayed?: boolean;
+  result?: { written: string[]; deleted: string[]; conflicts: string[] };
 }
 
 const ACTIVE = new Set(["queued", "running", "awaiting_approval"]);
@@ -229,8 +298,15 @@ const VERIFICATION_LABEL: Record<ModelOption["verification"], string> = {
 };
 
 export async function api<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...init });
-  const body = await res.json();
+  const headers = new Headers(init?.headers);
+  headers.set("Content-Type", "application/json");
+  if (account) headers.set("X-Runback-Account", account.id);
+  const res = await fetch(url, { ...init, headers });
+  // A proxy or tunnel can answer with its own HTML error page (e.g. a dropped connection): say so plainly.
+  const body = await res.json().catch(() => {
+    throw new Error(res.ok ? "The server sent an unexpected response. Please try again." : `The connection to AJS dropped (HTTP ${res.status}). Please try again in a moment.`);
+  });
+  if (account && (res.status === 401 || body.accountChanged)) signedOut();
   if (!res.ok) throw new Error(body.error ?? res.statusText);
   return body as T;
 }
@@ -242,7 +318,7 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(() => location.hash.slice(1) || null);
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<SettingsTab | null>(() => location.hash === "#settings" ? "Connections & billing" : null);
+  const [tab, setTab] = useState<SettingsTab | null>(() => location.hash === "#settings" ? (restricted ? "Project & model" : "Connections & billing") : null);
   const [sidebar, setSidebar] = useState(() => window.innerWidth > 760);
   const [draftNumber, setDraftNumber] = useState(0);
   const [search, setSearch] = useState<string | null>(null);
@@ -270,7 +346,7 @@ export function App() {
       const id = location.hash.slice(1) || null;
       setSelected(id);
       setError(null);
-      if (id === "settings") setTab("Connections & billing");
+      if (id === "settings") setTab(restricted ? "Project & model" : "Connections & billing");
     };
     window.addEventListener("hashchange", sync);
     window.addEventListener("focus", refreshConfig);
@@ -301,7 +377,8 @@ export function App() {
         const d = await api<RunDetail>(`/api/runs/${selected}`);
         if (stop) return;
         setDetail(d);
-        timer = setTimeout(tick, ACTIVE.has(d.run.status) ? 700 : 4000);
+        // Poll fast while a reply runs or a queued message is about to go out.
+        timer = setTimeout(tick, ACTIVE.has(d.run.status) || d.queue?.some((q) => q.status === "waiting") || d.reviews?.some((r) => r.status === "queued" || r.status === "running") ? 700 : 4000);
       } catch (e) {
         if (!stop) setError((e as Error).message);
       }
@@ -319,7 +396,65 @@ export function App() {
   const home = !selected || settingsPage;
   const current = detail?.run.id === selected ? detail : null;
   const started = (id: string) => { refreshRuns(); navigate(id); };
+  /** True when `id` is the open chat or one of its turns (the sidebar lists each chat's latest turn). */
+  const inChat = (id: string) => id === selected || Boolean(current?.turns.some((t) => t.id === id) && current.turns.some((t) => t.id === selected));
+  const deleteChat = async (id: string, label: string) => {
+    if (!window.confirm(`Delete "${label}" permanently?\n\nAll its messages, replies, timeline and AJS's copies of its files are removed. Your own folders are not touched. This can't be undone.`)) return;
+    try {
+      const r = await api<{ deleted: string[]; filesLeft: string[] }>(`/api/chats/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (selected && r.deleted.includes(selected)) navigate(null);
+      if (r.filesLeft.length) setError(`Chat deleted. Some of AJS's copies could not be removed yet (files in use): ${r.filesLeft.join(", ")}`);
+      refreshRuns();
+    } catch (e) { setError((e as Error).message); }
+  };
   const title = comparisonId ? "Comparison" : benchmarks ? "Benchmarks" : home ? "New chat" : current?.turns[0]?.message ?? "Conversation";
+
+  // ---- Portable chat context (Milestone 12) ----
+  const [pendingImport, setPendingImportState] = useState<PendingImport | null>(readPendingImport);
+  const setPendingImport = (v: PendingImport | null) => { setPendingImportState(v); writePendingImport(v); };
+  const [contextBusy, setContextBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [importPreview, setImportPreview] = useState<(PendingImport & { markdown: string; target: "home" | string }) | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const importTarget = useRef<"home" | string>("home");
+  const runContext = async (label: string, fn: () => Promise<void>) => {
+    setContextBusy(label); setError(null); setNotice(null);
+    try { await fn(); } catch (e) { setError((e as Error).message); } finally { setContextBusy(null); }
+  };
+  const exportContext = (chatId: string) => runContext("Preparing the export…", async () => {
+    const { snapshot, reused } = await currentSnapshot(chatId);
+    const a = document.createElement("a");
+    a.href = `/api/context-snapshots/${snapshot.id}/download${account ? `?account=${encodeURIComponent(account.id)}` : ""}`;
+    a.download = "";
+    document.body.appendChild(a); a.click(); a.remove();
+    setNotice(`Exported ${coversLabel(snapshot)} · ~${snapshot.tokens.toLocaleString()} tokens${reused ? " (unchanged since the last export: reused, no model call)" : snapshot.calls ? ` · ${snapshot.calls} compaction call(s)` : " · no model call"}${snapshot.pending_turn ? ". A reply is still pending: export again after it finishes for the complete version." : "."}`);
+  });
+  const newChatWithImport = (chatId: string) => runContext("Preparing the context for a new chat…", async () => {
+    const { snapshot } = await currentSnapshot(chatId);
+    setPendingImport({ snapshotId: snapshot.id, title: snapshot.title ?? "chat", covers: coversLabel(snapshot), tokens: snapshot.tokens, pending: Boolean(snapshot.pending_turn) });
+    setDraftNumber((n) => n + 1);
+    navigate(null);
+  });
+  const chooseImport = (target: "home" | string) => { importTarget.current = target; fileInput.current?.click(); };
+  const onImportFile = async (file: File | undefined) => {
+    if (!file) return;
+    await runContext("Reading the file…", async () => {
+      const markdown = await file.text();
+      const p = await api<{ title: string; covers: string; tokens: number; redactions: number; markdown: string }>("/api/context/preview", { method: "POST", body: JSON.stringify({ markdown }) });
+      setImportPreview({ ...p, target: importTarget.current });
+    });
+    if (fileInput.current) fileInput.current.value = "";
+  };
+  const attachPreview = () => {
+    const p = importPreview!;
+    setImportPreview(null);
+    if (p.target === "home") return setPendingImport({ markdown: p.markdown, title: p.title, covers: p.covers, tokens: p.tokens, redactions: p.redactions });
+    runContext("Attaching the context…", async () => {
+      await api(`/api/chats/${encodeURIComponent(p.target)}/context`, { method: "POST", body: JSON.stringify({ markdown: p.markdown }) });
+      await loadDetail(p.target);
+      setNotice(`Context attached as background (${p.covers}, ~${p.tokens.toLocaleString()} tokens). Your messages and draft are unchanged; it is used from your next message.`);
+    });
+  };
   return <div className={`studio ${sidebar ? "with-sidebar" : ""}`}>
     {sidebar && <>
       <button className="nav-scrim" aria-label="Close sidebar" onClick={() => setSidebar(false)} />
@@ -328,31 +463,46 @@ export function App() {
         <nav className="rail-nav">
           <button className="new-chat" onClick={() => { setDraftNumber(n => n + 1); navigate(null); }}><Icon name="newChat" />New chat</button>
           <button onClick={() => setSearch(search === null ? "" : null)} aria-expanded={search !== null}><Icon name="search" />Search chats</button>
-          <button aria-current={benchmarks ? "page" : undefined} onClick={() => navigate("benchmarks")}><Icon name="chart" />Benchmarks</button>
+          {!restricted && <button aria-current={benchmarks ? "page" : undefined} onClick={() => navigate("benchmarks")}><Icon name="chart" />Benchmarks</button>}
         </nav>
         <section className="history"><h2>Recent chats</h2>
           {search !== null && <input type="search" aria-label="Search recent chats" autoFocus placeholder="Search chats…" value={search} onChange={e => setSearch(e.target.value)} />}
-          <div className="history-items">{chats.filter(c => c.title.toLowerCase().includes((search ?? "").toLowerCase())).map(c => <button key={c.id} title={c.title} aria-current={c.id === selected ? "page" : undefined} onClick={() => navigate(c.id)}>
-            {c.branch_label && <small>{c.branch_label}</small>}<span>{c.title}</span>{["paused", "awaiting_approval"].includes(c.status) && <i className="needs-attention" title={c.status} />}
-          </button>)}</div>
+          <div className="history-items">{chats.filter(c => c.title.toLowerCase().includes((search ?? "").toLowerCase())).map(c => <div className="history-item" key={c.id}>
+            <button title={c.title} aria-current={inChat(c.id) ? "page" : undefined} onClick={() => navigate(c.id)}>
+              {c.branch_label && <small>{c.branch_label}</small>}<span>{c.title}</span>{["paused", "awaiting_approval"].includes(c.status) && <i className="needs-attention" title={c.status} />}
+            </button>
+            <button className="icon-button delete-chat" title="Delete this chat permanently" aria-label={`Delete chat: ${c.title}`} onClick={() => deleteChat(c.id, c.title)}><Icon name="trash" /></button>
+          </div>)}</div>
           {!chats.length && <p className="muted">Your chats will appear here.</p>}
         </section>
-        <div className="rail-foot"><button onClick={() => openSettings("Connections & billing")}><Icon name="settings" />Settings</button>
-          <div className="workspace-profile"><span className="profile-icon"><Icon name="terminal" /></span><div><b>Local workspace</b><small><i className={worker?.online ? "online-dot" : "offline-dot"} />{worker?.online ? "Worker online" : "Worker offline"}</small></div></div>
+        <div className="rail-foot"><button onClick={() => openSettings(restricted ? "Project & model" : "Connections & billing")}><Icon name="settings" />Settings</button>
+          {account?.role === "admin" && <a className="admin-link" href="/admin">Admin: people, limits and models</a>}
+          {account && <button onClick={() => void logout().catch(e => setError(e.message))}>Sign out</button>}
+          <div className="workspace-profile"><span className="profile-icon"><Icon name="terminal" /></span><div><b>{account?.email ?? "Local workspace"}</b><small><i className={worker?.online ? "online-dot" : "offline-dot"} />{worker?.online ? "Worker online" : "Worker offline"}</small></div></div>
         </div>
       </aside></>}
     <main className="stage">
       <div className="topbar">{!sidebar && <button className="icon-button" aria-label="Open sidebar" onClick={() => setSidebar(true)}><Icon name="panel" /></button>}
         <span className="crumb">Workspace</span><span className="slash">/</span><span className="page-title">{title}</span>
-        {sandbox && <span className="sandbox-indicator" title={sandbox.detail}><i className={sandbox.available ? "online-dot" : "offline-dot"} />{sandbox.available ? "Sandbox ready" : "Sandbox offline"}</span>}
+        {current && !home && !benchmarks && !comparisonId && <div className="context-actions" role="group" aria-label="Chat context">
+          <button className="secondary" disabled={Boolean(contextBusy)} title="Download a compact Markdown snapshot of this chat (paste it into any AI chat, or import it here later)" onClick={() => exportContext(current.run.id)}><Icon name="download" /><span>Export context</span></button>
+          <button className="secondary" disabled={Boolean(contextBusy)} title="Attach an exported context file to this chat as background" onClick={() => chooseImport(current.run.id)}><Icon name="upload" /><span>Import context</span></button>
+          <button className="secondary" disabled={Boolean(contextBusy)} title="Start a separate new chat with this chat's compact context already loaded (this chat stays as it is)" onClick={() => newChatWithImport(current.run.id)}><Icon name="newChat" /><span>New chat with import</span></button>
+        </div>}
+        {current && !home && !benchmarks && !comparisonId && <button className="icon-button delete-chat topbar-delete" title="Delete this chat permanently" aria-label="Delete this chat permanently" onClick={() => deleteChat(current.run.id, title)}><Icon name="trash" /></button>}
+        {!restricted && sandbox && <span className="sandbox-indicator" title={sandbox.detail}><i className={sandbox.available ? "online-dot" : "offline-dot"} />{sandbox.available ? "Sandbox ready" : "Sandbox offline"}</span>}
       </div>
-      {sandbox && !sandbox.available && <div className="banner bad">Sandbox unavailable. {sandbox.detail}</div>}
+      {!restricted && sandbox && !sandbox.available && <div className="banner bad">Sandbox unavailable. {sandbox.detail}</div>}
       {error && <div className="banner bad" role="alert">{error}</div>}
-      {config && <StartRun key={draftNumber} config={config} onStarted={started} home={home} tab={tab} onTab={openSettings} close={closeSettings} />}
+      {contextBusy && <div className="banner info" role="status">{contextBusy}</div>}
+      {notice && <div className="banner ok" role="status">{notice} <button className="link" onClick={() => setNotice(null)}>Dismiss</button></div>}
+      <input ref={fileInput} type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden onChange={(e) => onImportFile(e.target.files?.[0])} />
+      {importPreview && <ImportPreviewCard preview={importPreview} onAttach={attachPreview} onCancel={() => setImportPreview(null)} />}
+      {config && <StartRun key={draftNumber} config={config} onStarted={started} home={home} tab={tab} onTab={openSettings} close={closeSettings} pendingImport={pendingImport} onImportUsed={() => setPendingImport(null)} onChooseImport={() => chooseImport("home")} />}
       {benchmarks && <div className="work-page"><h1>Benchmarks</h1><BenchmarksView /></div>}
       {comparisonId && <div className="work-page"><h1>Comparison</h1><CompareView key={comparisonId} id={comparisonId} onOpenRun={navigate} /></div>}
       {!home && !benchmarks && !comparisonId && (current && config ?
-        <Conversation key={current.run.id} detail={current} models={config.models} reload={() => loadDetail(current.run.id)} onNavigate={started} /> :
+        <Conversation attachmentsEnabled={config.attachmentsEnabled} key={current.run.id} detail={current} models={config.models} allowedModels={config.allowedModels} reload={() => loadDetail(current.run.id)} onNavigate={started} /> :
         !error && <p className="loading">Loading conversation…</p>)}
     </main>
   </div>;
@@ -376,20 +526,31 @@ interface ChatDefaults {
 }
 const preferenceKey = "handoff-lab.chat-defaults.v1";
 function readChatDefaults(): Partial<ChatDefaults> {
+  if (account) return account.preferences as Partial<ChatDefaults>;
   try { return JSON.parse(localStorage.getItem(preferenceKey) ?? "{}") ?? {}; }
   catch { return {}; }
 }
 
-function StartRun({ config, onStarted, home, tab, onTab, close }: {
+function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, onImportUsed, onChooseImport }: {
   config: Config; onStarted: (id: string) => void; home: boolean; tab: SettingsTab | null;
   onTab: (tab: SettingsTab) => void; close: () => void;
+  /** Context to load as background into this new chat (Import context / New chat with import). */
+  pendingImport: PendingImport | null; onImportUsed: () => void; onChooseImport: () => void;
 }) {
   const [saved] = useState(readChatDefaults);
   const settingsChanged = useRef(false);
   const [task, setTask] = useState("");
-  const [sourceKind, setSourceKind] = useState<"chat" | "fixture" | "path" | "empty">(saved.sourceKind ?? "fixture");
+  // Every new chat starts as Just chat (the project type is chosen per chat, never carried over).
+  const [sourceKind, setSourceKind] = useState<"chat" | "fixture" | "path" | "empty">("chat");
   const [fixture, setFixture] = useState(saved.fixture ?? config.fixtures[0] ?? "");
   const [folder, setFolder] = useState(saved.folder ?? "");
+  // Where a NEW project is saved ("Empty folder"). Required, and deliberately not remembered:
+  // after a chat it is no longer empty, so every new project gets its own folder.
+  const [saveDir, setSaveDir] = useState("");
+  // Hosted people: the project's folder is on THEIR computer, picked in the browser (or a .zip after each reply).
+  const hostedPerson = Boolean(account && account.role !== "admin");
+  const [localDir, setLocalDir] = useState<FileSystemDirectoryHandle | null>(null);
+  const [downloadOnly, setDownloadOnly] = useState(!canPickFolder);
   const [modelId, setModelId] = useState(saved.modelId ?? "auto");
   const [allowed, setAllowed] = useState<LiveProvider[]>(saved.allowed ?? config.routing.defaultAllowedProviders);
   const [askWrites, setAskWrites] = useState(saved.askWrites ?? false);
@@ -401,7 +562,10 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
   const [rules, setRules] = useState(saved.rules ?? "");
   const [contextBudget, setContextBudget] = useState(saved.contextBudget ?? 0);
   const [mcp, setMcp] = useState(saved.mcp ?? false);
+  // "Review before saving": per message, never remembered (off by default).
+  const [reviewFirst, setReviewFirst] = useState(false);
   const [sending, setSending] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
   const [previewKey, setPreviewKey] = useState("");
 
   const [preview, setPreview] = useState<{ route?: RouteDecision; constraints?: Constraint[]; connection?: ConnectionInfo; error?: string } | null>(null);
@@ -411,23 +575,47 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
   useEffect(() => {
     if (!settingsChanged.current) return;
     settingsChanged.current = false;
+    if (account) {
+      account.preferences = JSON.parse(defaults);
+      void api("/account/preferences", { method: "PUT", body: defaults }).catch(e => setError(e.message));
+      return;
+    }
     try { localStorage.setItem(preferenceKey, defaults); } catch { /* The current chat still uses these settings. */ }
   }, [defaults]);
 
-  const source = sourceKind === "chat" ? { kind: "chat" } : sourceKind === "fixture" ? { kind: "fixture", name: fixture } : sourceKind === "path" ? { kind: "path", path: folder } : { kind: "empty" };
+  const source = sourceKind === "chat" ? { kind: "chat" } : sourceKind === "fixture" ? { kind: "fixture", name: fixture } : sourceKind === "path" ? { kind: "path", path: folder }
+    : hostedPerson ? { kind: "empty", ...(localDir && !downloadOnly ? { localFolder: localDir.name } : { downloadOnly: true }) } : { kind: "empty", outputDir: saveDir };
+  // The model button next to Send: only the models usable right now (hosted people: the ones the admin
+  // gave them; otherwise every connected model, or the scripted mocks when nothing is connected).
+  // The full list, including Auto, stays in Settings → Project & model.
+  const usableNow = (() => {
+    if (config.allowedModels) return config.models.filter((m) => config.allowedModels!.includes(m.id));
+    const connected = config.models.filter((m) => !m.scripted && m.available && !m.billingBlocked);
+    return connected.length ? connected : config.models.filter((m) => m.scripted);
+  })();
+  const picked = config.models.find((m) => m.id === modelId);
+  const selectedModel = picked;
+  const chipModels = !config.allowedModels && picked && !usableNow.includes(picked) && modelId !== "auto" ? [...usableNow, picked] : usableNow;
+  const chosenModel = chipModels.find((m) => m.id === modelId) ?? chipModels[0];
+  const effectiveModelId = chosenModel?.id ?? modelId;
+  // Choosing a model is consent to send this chat to its provider (as when switching models in a chat).
+  const allowedProviders = chosenModel && !chosenModel.scripted && !allowed.includes(chosenModel.provider as LiveProvider) ? [...allowed, chosenModel.provider as LiveProvider] : allowed;
   const payload = {
-    task,
+    task: attachmentPrompt(task, file),
+    ...(file ? { attachmentInfo: { name: file.name, mimeType: file.type, size: file.size } } : {}),
     source,
-    modelId,
-    dataPolicy: { allowedProviders: allowed },
+    modelId: effectiveModelId,
+    dataPolicy: { allowedProviders },
     rules,
     settings: { writePolicy: askWrites ? "ask" : "auto", network, orchestration, maxSteps, maxDurationMs: maxMinutes * 60_000, maxCostUsd: maxCost, contextBudgetTokens: contextBudget, mcp },
   };
   const payloadKey = JSON.stringify(payload);
+  // A local folder needs its path; a new project needs its save folder. No sending without them.
+  const missingFolder = (sourceKind === "path" && !folder.trim()) || (sourceKind === "empty" && (hostedPerson ? !localDir && !downloadOnly : !saveDir.trim()));
 
   // Route preview: computed locally on the server; nothing is sent to any provider.
   useEffect(() => {
-    if (!task.trim() || (sourceKind === "path" && !folder.trim())) {
+    if (!payload.task || missingFolder) {
       setPreview(null);
       return;
     }
@@ -454,8 +642,16 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
           return;
         }
       }
-      const { runId } = await api<{ runId: string }>("/api/runs", { method: "POST", body: payloadKey });
+      const importedContext = pendingImport ? (pendingImport.snapshotId !== undefined ? { snapshotId: pendingImport.snapshotId } : { markdown: pendingImport.markdown }) : undefined;
+      const { runId } = await api<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ ...payload, attachment: await encodeAttachment(file), reviewBeforeSave: sourceKind === "empty" && reviewFirst, importedContext }) });
+      setFile(null);
       setTask("");
+      setReviewFirst(false);
+      if (pendingImport) onImportUsed();
+      setSaveDir(""); // that folder now belongs to this chat; the next new project needs its own
+      // The chat remembers the folder on this person's computer (each reply's files are written there).
+      if (hostedPerson && sourceKind === "empty" && localDir && !downloadOnly) await saveFolder(runId, localDir).catch(() => {});
+      setLocalDir(null);
       onStarted(runId);
     } catch (e) {
       setError((e as Error).message);
@@ -464,10 +660,45 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
 
   const live = config.models.filter((m) => !m.scripted);
   const mocks = config.models.filter((m) => m.scripted);
-  const selectedModel = config.models.find((m) => m.id === modelId);
   const toggle = (p: LiveProvider) => setAllowed((a) => (a.includes(p) ? a.filter((x) => x !== p) : [...a, p]));
 
-  const sourceName = sourceKind === "chat" ? "Just chat" : sourceKind === "fixture" ? fixture : sourceKind === "empty" ? "Empty project" : folder || "Choose folder";
+  const sourceName = sourceKind === "chat" ? "Just chat" : sourceKind === "fixture" ? fixture : sourceKind === "empty"
+    ? (hostedPerson ? (localDir && !downloadOnly ? `New project → ${localDir.name}` : downloadOnly ? "New project (download)" : "Choose save folder") : saveDir.trim() ? `New project → ${saveDir.trim().split(/[\\/]/).filter(Boolean).pop()}` : "Choose save folder")
+    : folder || "Choose folder";
+  const chooseLocalDir = async () => {
+    try {
+      const dir = await pickFolder();
+      if (!(await isEmptyFolder(dir))) {
+        setError(`“${dir.name}” isn't empty. Choose a new or empty folder for the new project.`);
+        return;
+      }
+      setError(null);
+      setLocalDir(dir);
+      setDownloadOnly(false);
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") setError((e as Error).message);
+    }
+  };
+  const saveDirField = hostedPerson ? <div className="save-dir">
+    <span>Save the new project on your computer <b>(required)</b></span>
+    {canPickFolder ? <div className="local-dir">
+      <button type="button" className="secondary" onClick={chooseLocalDir}>{localDir ? `Folder: ${localDir.name} (change)` : "Choose a folder on your computer"}</button>
+      <label className="inline muted"><input type="checkbox" checked={downloadOnly} onChange={(e) => setDownloadOnly(e.target.checked)} /> Download as .zip instead</label>
+    </div> : <p className="muted">This browser can't save into a folder on your computer (use Chrome or Edge for that). You'll get <b>Download .zip</b> after each reply.</p>}
+    <small className="muted">AJS works on a temporary copy on its server; after every reply your browser writes the new and changed files into your folder. Files you change there yourself are never overwritten.</small>
+  </div> : <label className="save-dir">
+    <span>Save the new project in <b>(required)</b></span>
+    <input type="text" required aria-required="true" placeholder="C:\Users\me\projects\my-app  or  /home/me/my-app" value={saveDir} onChange={(e) => setSaveDir(e.target.value)} />
+    <small className="muted">A new or empty folder (it's created if it doesn't exist yet). The agent works on its own copy; after every reply AJS saves that reply's new and changed files here. Files you edit here yourself are never overwritten.</small>
+  </label>;
+  // "Local folder or repository": the path is required, right under the message box (not only in Settings).
+  const folderField = <label className="save-dir">
+    <span>Folder or repository on this computer <b>(required)</b></span>
+    <input type="text" required aria-required="true" placeholder="C:\Users\me\code\my-repo  or  /home/me/my-repo" value={folder} onChange={(e) => { settingsChanged.current = true; setFolder(e.target.value); }} />
+    <small className="muted">{account && account.role !== "admin"
+      ? "This means a folder on the computer running AJS, not on yours, so only the admin can use it. Use Just chat or a sample project."
+      : "An existing folder on this computer (a Git repository is fine). The agent works on a copy; your folder is never changed: you get a patch to apply."}</small>
+  </label>;
   const ready = previewKey === payloadKey && Boolean(preview?.route);
   const loadDemo = () => {
     setTask(FLAGSHIP.task);
@@ -482,28 +713,41 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
     {home && <div className="welcome"><div className="welcome-inner">
       <div className="welcome-mark"><Mark label="AJS" /></div>
       <h1>What are we working on?</h1>
-      <p className="welcome-sub">Ask a question or give your coding agent a task.</p>
-      <Composer placeholder={sourceKind === "chat" ? "Message AJS… (just chat: no project, no tools)" : undefined} value={task} onChange={setTask} send={run} disabled={!task.trim() || sending || (sourceKind === "path" && !folder.trim()) || Boolean(previewKey === payloadKey && preview?.error)}>
+      <p className="welcome-sub">{restricted ? "Start a private chat or import context from a previous one." : "Ask a question or give your coding agent a task."}</p>
+      <Composer placeholder={sourceKind === "chat" ? "Message AJS… (just chat: no project, no tools)" : undefined} value={task} onChange={setTask} send={run} disabled={!payload.task || sending || (!!file && !supportsAttachments(chosenModel?.provider)) || missingFolder || Boolean(previewKey === payloadKey && preview?.error)}>
         <button type="button" className="tool-chip" onClick={() => onTab("Project & model")}><Icon name="folder" /><span>{sourceName}</span></button>
-        <button type="button" className="model-chip" onClick={() => onTab("Project & model")}><span>{selectedModel?.label ?? "Auto model"}</span><Icon name="down" /></button>
+        <label className="model-chip" title="Model for this chat (all models and Auto: Settings → Project & model)">
+          <span className="sr-only">Model for this chat</span>
+          <select aria-label="Model for this chat" value={chosenModel?.id ?? ""} disabled={!chipModels.length} onChange={(e) => { settingsChanged.current = true; setModelId(e.target.value); }}>
+            {!chipModels.length && <option value="">No models available</option>}
+            {chipModels.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+          </select>
+        </label>
+        {sourceKind === "empty" && <ReviewToggle on={reviewFirst} onChange={setReviewFirst} />}
+        {config.attachmentsEnabled && <AttachmentPicker file={file} provider={chosenModel?.provider} sending={sending} onChange={setFile} onError={setError} />}
+        {!pendingImport && <button type="button" className="tool-chip" title="Load an exported context file as background for this new chat" onClick={onChooseImport}><Icon name="upload" /><span>Import context</span></button>}
       </Composer>
-      {task.trim() && previewKey === payloadKey && preview?.route && <details className="route-info"><summary>{preview.route.modelId} · {preview.connection?.billing.label ?? preview.route.provider} · Run details</summary>
+      {pendingImport && <ContextChip title={pendingImport.title} covers={pendingImport.covers} tokens={pendingImport.tokens} pending={pendingImport.pending} note="Loaded once as background into this new chat; it starts with your next message." onRemove={onImportUsed} />}
+      {sourceKind === "empty" && saveDirField}
+      {sourceKind === "path" && folderField}
+      {task.trim() && missingFolder && <p className="hint" role="status">{sourceKind === "empty" ? "Choose where to save the new project first: sending is off until you do." : "Enter the folder or repository path first: sending is off until you do."}</p>}
+      {payload.task && preview?.route && <details className="route-info"><summary>{preview.route.modelId} · {preview.connection?.billing.label ?? preview.route.provider} · Run details</summary>
         <p>{preview.route.explanation}</p>{preview.connection && <ConnectionLine info={preview.connection} provider={preview.route.provider} />}
         <small>Estimated first call up to ${preview.route.estimate.firstCallMaxCostUsd.toFixed(4)} · run limit ${preview.route.estimate.maxCostUsd}</small>
         {Boolean(preview.constraints?.length) && <ConstraintList constraints={preview.constraints!} title="Pinned rules" />}
       </details>}
-      {task.trim() && previewKey === payloadKey && preview?.route && !preview.route.scripted && preview.connection && <ConnectionLine provider={preview.route.provider} info={preview.connection} />}
+      {payload.task && preview?.route && !preview.route.scripted && preview.connection && <ConnectionLine provider={preview.route.provider} info={preview.connection} />}
       {(error || (previewKey === payloadKey && preview?.error)) && <p className="error" role="alert">{error ?? preview?.error}</p>}
-      <div className="suggestions">
+      {!restricted && <div className="suggestions">
         <button onClick={() => setTask(DEFAULT_TASK)}><Icon name="code" />Explore project</button>
         <button onClick={() => { setSourceKind("fixture"); setFixture("buggy-calculator"); setModelId("mock-fix-tests-v1"); setTask("Find the failing calculator test and fix the bug."); }}><Icon name="terminal" />Fix a test</button>
         <button onClick={loadDemo} title="Load the 2-minute demo"><Icon name="play" />Try the demo</button>
-      </div>
+      </div>}
     </div></div>}
     {tab && <SettingsDialog tab={tab} onTab={onTab} close={close}>
       {tab === "Connections & billing" && <SettingsView />}
       {tab === "Project & model" && <div onChangeCapture={() => { settingsChanged.current = true; }}><h3>New chat defaults</h3>
-      <fieldset className="source-options">
+      {!restricted && <fieldset className="source-options">
         <legend>What should this chat work on?</legend>
         <label className="inline">
           <input type="radio" checked={sourceKind === "chat"} onChange={() => setSourceKind("chat")} /> <b>Just chat</b> (no project)
@@ -528,7 +772,8 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
         <label className="inline">
           <input type="radio" checked={sourceKind === "empty"} onChange={() => setSourceKind("empty")} /> Empty folder
         </label>
-        <small className="muted source-hint">Start from nothing: the agent creates new files (e.g. "build a small CLI that…") in a fresh folder, with tools and the sandbox available.</small>
+        <small className="muted source-hint">Start a new project (e.g. "build a small CLI that…"). You choose the folder it is saved in before the chat starts; tools and the sandbox are available, and every reply's files are saved into that folder.</small>
+        {sourceKind === "empty" && saveDirField}
         <details className="source-compare">
           <summary>How these differ</summary>
           <table className="facts">
@@ -547,7 +792,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
                 <td>None</td>
                 <td>A built-in practice project</td>
                 <td>A copy of your folder</td>
-                <td>None at first</td>
+                <td>None at first (the folder you choose must be new or empty)</td>
               </tr>
               <tr>
                 <th>Can read/edit files and run tests</th>
@@ -561,7 +806,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
                 <td>Never</td>
                 <td>Never</td>
                 <td>Never (you apply the patch)</td>
-                <td>Never</td>
+                <td>Only the save folder you chose: each reply's new files are copied there (your own edits there are never overwritten)</td>
               </tr>
               <tr>
                 <th>Diff, checks, checkpoints</th>
@@ -580,13 +825,13 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
             </tbody>
           </table>
         </details>
-      </fieldset>
-      {sourceKind === "chat" && <p className="muted">In a chat, “How to run it”, rules about files, and sandbox settings don't apply. With no provider connected, a scripted demo chat model answers and says so; connect a real model in Connections &amp; billing.</p>}
+      </fieldset>}
+      {!restricted && sourceKind === "chat" && <p className="muted">In a chat, “How to run it”, rules about files, and sandbox settings don't apply. With no provider connected, a scripted demo chat model answers and says so; connect a real model in Connections &amp; billing.</p>}
       <label>
         Model
         <select value={modelId} onChange={(e) => setModelId(e.target.value)}>
           <option value="auto">Auto (recommended)</option>
-          {LIVE.map((p) => (
+          {LIVE.filter((p) => live.some((m) => m.provider === p.id)).map((p) => (
             <optgroup key={p.id} label={`${p.name} (one model for the whole run)`}>
               {live
                 .filter((m) => m.provider === p.id)
@@ -613,7 +858,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
           </small>
         )}
       </label>
-      <label>
+      {!restricted && <label>
         How to run it
         <select value={orchestration} onChange={(e) => setOrchestration(e.target.value as typeof orchestration)}>
           <option value="auto">Auto: simple tasks direct, larger coding tasks as a team</option>
@@ -621,7 +866,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
           <option value="team">Team: planner → coder ∥ test writer → reviewer → ≤1 repair</option>
         </select>
         <small className="muted">Every role uses the same selected model. Results are judged by checks that actually run.</small>
-      </label>
+      </label>}
       </div>}
       {tab === "Permissions" && <div onChangeCapture={() => { settingsChanged.current = true; }}><h3>New chat permissions</h3>
       <label>
@@ -639,13 +884,13 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
         <small className="muted">Only the one selected provider receives anything. Routing is decided locally.</small>
       </fieldset>
       <section className="settings"><h3>Permissions &amp; limits</h3>
-        <label className="inline">
+        {!restricted && <><label className="inline">
           <input type="checkbox" checked={askWrites} onChange={(e) => setAskWrites(e.target.checked)} /> Ask me before every file change
         </label>
         <label className="inline">
           <input type="checkbox" checked={network} onChange={(e) => setNetwork(e.target.checked)} /> Allow network inside the sandbox (off by default)
         </label>
-        {config.mcp?.length > 0 && (
+        </>}{config.mcp?.length > 0 && (
           <label className="inline">
             <input type="checkbox" checked={mcp} onChange={(e) => setMcp(e.target.checked)} /> Allow the read-only docs server (MCP): {config.mcp.map((m) => `${m.name}: ${m.allowedTools.join(", ")}`).join("; ")}
           </label>
@@ -671,49 +916,94 @@ function StartRun({ config, onStarted, home, tab, onTab, close }: {
         <small className="muted">
           Context budget 0 = the model's own context window. A small value (e.g. 2800 with the payment mocks, as in the 2-minute demo) forces the context manager to compact and start a fresh context mid-run, so you can watch rules survive it.
         </small>
-        <small className="muted">Pre-approved sandbox commands: {config.approvedCommands.join(", ")}. Anything else, secret files, and CI/VCS config need your approval.</small>
+        {!restricted && <small className="muted">Pre-approved sandbox commands: {config.approvedCommands.join(", ")}. Anything else, secret files, and CI/VCS config need your approval.</small>}
       </section></div>}
     </SettingsDialog>}
   </>;
 }
 
-function Conversation({ detail, models, reload, onNavigate }: {
-  detail: RunDetail; models: ModelOption[]; reload: () => Promise<void>; onNavigate: (id: string) => void;
+function Conversation({ detail, models, allowedModels, reload, onNavigate, attachmentsEnabled }: {
+  attachmentsEnabled?: boolean;
+  detail: RunDetail; models: ModelOption[]; allowedModels?: string[]; reload: () => Promise<void>; onNavigate: (id: string) => void;
 }) {
   const [message, setMessage] = useState("");
+  const [file, setFile] = useState<DraftAttachment | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  // "Review before saving" applies to the next message only (also if it is queued).
+  const [reviewFirst, setReviewFirst] = useState(false);
   const run = detail.run;
   // The model for the NEXT message. Changing it is always your explicit choice; the chat so far is carried over.
   const [nextModel, setNextModel] = useState(run.model_id);
   useEffect(() => setNextModel(run.model_id), [run.model_id]);
-  const choices = models.filter((m) => m.id === run.model_id || (m.available && !m.billingBlocked && (!m.scripted || run.provider === "mock")));
+  const choices = models.filter((m) => m.id === run.model_id || (allowedModels ? allowedModels.includes(m.id) : m.available && !m.billingBlocked && (!m.scripted || run.provider === "mock")));
   const chosen = models.find((m) => m.id === nextModel);
   const turns = detail.turns;
   const index = turns.findIndex(t => t.id === run.id);
   const latest = turns[turns.length - 1];
   const busy = ACTIVE.has(run.status) || run.status === "paused";
+  const heldSave = detail.saveState?.state === "held";
   const anchor = useRef<HTMLDivElement>(null);
   useEffect(() => { if (index > 0) anchor.current?.scrollIntoView({ block: "start" }); }, [index]);
+  // Messages sent while this reply runs wait in a queue (on the server) and go out, in order, when it finishes.
+  const queue = detail.queue ?? [];
+  const waiting = queue.filter((q) => q.status === "waiting");
+  // Follow the chat to the next reply once a queued message has gone out.
+  // (Only from the latest turn: looking back at an older turn never jumps away.)
+  const follow = useRef(waiting.length > 0 && latest.id === run.id);
+  if (waiting.length > 0 && latest.id === run.id) follow.current = true;
+  useEffect(() => { if (latest.id !== run.id && follow.current) onNavigate(latest.id); }, [latest.id, run.id, onNavigate]);
+  // Hosted Empty-folder project: the folder lives on this person's computer (see localFolders.ts).
+  const hostedProject = Boolean(account && account.role !== "admin" && run.output_dir);
+  const [localDir, setLocalDir] = useState<FileSystemDirectoryHandle | null>(null);
+  useEffect(() => { if (hostedProject) void loadFolder(turns[0].id).then((d) => setLocalDir(d ?? null)); }, [hostedProject, turns[0].id]);
   const send = async () => {
     setSending(true);
     setError("");
     try {
-      const r = await api<{ runId: string }>(`/api/runs/${run.id}/messages`, { method: "POST", body: JSON.stringify({ message, ...(nextModel !== run.model_id ? { modelId: nextModel } : {}) }) });
+      // Before a follow-up: the last reply's files are in the folder, then the folder's CURRENT files go
+      // to AJS, so this message starts from the person's own edits. (Queued messages start from AJS's copy.)
+      if (hostedProject && localDir && !busy && latest.id === run.id) {
+        if (!(await folderPermission(localDir, true))) throw new Error(`Allow AJS to use “${localDir.name}” to continue this project.`);
+        await syncTurnToFolder(run.id, localDir);
+        await api(`/api/runs/${run.id}/folder-snapshot`, { method: "POST", body: JSON.stringify({ files: await readFolder(localDir) }) });
+      }
+      const r = await api<{ queued: true } | { queued: false; runId: string }>(`/api/runs/${run.id}/messages`, { method: "POST", body: JSON.stringify({ message: attachmentPrompt(message, file), attachment: await encodeAttachment(file), ...(nextModel !== run.model_id ? { modelId: nextModel } : {}), ...(run.output_dir && reviewFirst ? { reviewBeforeSave: true } : {}) }) });
+      setFile(null);
       setMessage("");
-      onNavigate(r.runId);
+      setReviewFirst(false);
+      if (r.queued) { follow.current = true; await reload(); }
+      else onNavigate(r.runId);
     } catch (e) { setError((e as Error).message); } finally { setSending(false); }
+  };
+  // The X in the message box: stops the whole reply being worked on. Queued messages then go out right away.
+  const stop = async () => {
+    try { await api(`/api/runs/${run.id}/cancel`, { method: "POST" }); await reload(); }
+    catch (e) { setError((e as Error).message); }
+  };
+  const unqueue = async (id: number) => {
+    try { await api(`/api/queue/${id}`, { method: "DELETE" }); await reload(); }
+    catch (e) { setError((e as Error).message); }
   };
   return <div className="thread">
     <div className="transcript">{turns.slice(0, index + 1).map(t => <article key={t.id} ref={t.id === run.id ? anchor : undefined}>
-      <div className="user-message">{t.message}</div>
+      <div className="user-message">{t.message}{t.attachment_name && <small className="sent-attachment"><Icon name="paperclip" />{t.attachment_name}{latest.id === run.id && <button type="button" className="link" disabled={sending} onClick={() => { setFile({ fromTurn: t.id, name: t.attachment_name!, type: t.attachment_type! }); setError(""); }}>Attach again</button>}</small>}</div>
       <div className="assistant-tag"><Mark /><b>AJS</b>{t.model_id && <span className="turn-model">{t.model_id}</span>}{t.id === run.id && <span className={`status ${run.status}`}>{run.status.replace(/_/g, " ")}</span>}</div>
       <div className="answer">{t.final_text ? <ChatAnswer text={t.final_text} /> : (t.status === "running" ? "Working on your request…" : t.status === "queued" ? "Waiting for the worker…" : t.status === "paused" ? "This run needs your attention." : t.status === "awaiting_approval" ? "A tool is waiting for your approval." : "This turn ended without a final reply.")}</div>
       {t.id !== run.id && <button className="link" onClick={() => onNavigate(t.id)}>View run details</button>}
+    </article>)}
+    {latest.id === run.id && queue.map((q, i) => <article key={`q${q.id}`} className="queued-message">
+      <div className="user-message">{q.message}{q.attachment_name && <small className="sent-attachment"><Icon name="paperclip" />{q.attachment_name}</small>}</div>
+      <div className="queued-state">
+        {q.status === "waiting"
+          ? <span>{i === 0 ? (heldSave ? "Queued: sent once you decide whether to save the reviewed changes above" : "Queued: sent automatically when the reply above finishes") : `Queued (#${i + 1}): sent after the messages before it`}{q.model_id && q.model_id !== run.model_id ? <> · on <code>{q.model_id}</code></> : ""}{q.review_before_save ? " · review before saving" : ""}</span>
+          : <span className="error">Not sent: {q.error}</span>}
+        <button type="button" className="link" title="Remove this message from the queue; it will not be sent" onClick={() => unqueue(q.id)}>{q.status === "waiting" ? "Cancel" : "Dismiss"}</button>
+      </div>
     </article>)}</div>
     <RunView detail={detail} models={models} reload={reload} onNavigate={onNavigate} />
     <div className="reply-dock">{latest.id !== run.id ? <button className="secondary" onClick={() => onNavigate(latest.id)}>Continue at latest message</button> :
-      <><Composer followUp value={message} onChange={setMessage} send={send} disabled={busy || sending || !message.trim()}>
+      <><Composer followUp value={message} onChange={setMessage} send={send} disabled={sending || !attachmentPrompt(message, file) || (!!file && !supportsAttachments(chosen?.provider))} onStop={busy ? stop : undefined}>
         <label className="reply-model">
           <span className="sr-only">Model for your next message</span>
           <select aria-label="Model for your next message" value={nextModel} onChange={(e) => setNextModel(e.target.value)}>
@@ -729,8 +1019,57 @@ function Conversation({ detail, models, reload, onNavigate }: {
             {nextModel !== run.model_id ? " · switching models: the chat so far goes to the new model" : ""}
           </small>
         </label>
-      </Composer>{error && <p role="alert" className="error">{error}</p>}</>}</div>
+        {attachmentsEnabled && <AttachmentPicker file={file} provider={chosen?.provider} sending={sending} onChange={setFile} onError={setError} />}
+        {run.output_dir && <ReviewToggle on={reviewFirst} onChange={setReviewFirst} />}
+      </Composer>
+      {detail.importedContext && <ContextChip title={detail.importedContext.title} covers={detail.importedContext.covers} tokens={detail.importedContext.condensedTokens ?? detail.importedContext.tokens} pending={detail.importedContext.pending} note={detail.importedContext.condensedTokens ? "Background for this chat (condensed once to fit this model)." : "Background for this chat's requests."} onRemove={async () => { if (window.confirm("Remove the imported context from this chat? Its messages stay; later replies won't see the imported background.")) { await api(`/api/chats/${run.id}/context`, { method: "DELETE" }); await reload(); } }} />}
+      {hostedProject && latest.id === run.id && !ACTIVE.has(run.status) && run.status !== "paused" && <LocalFolderSync runId={run.id} folder={localDir} onError={setError} />}
+      {!busy && heldSave && <p className="busy-note" role="status">The reviewed changes above are not saved yet. Messages you send now are queued until you choose “Save to folder” or “Keep unsaved”.</p>}
+      {busy && <p className="busy-note" role="status">
+        {run.status === "paused" ? "This reply is paused (see above). Messages you send now are queued: they go out once you resume it, switch its model, or stop it with ✕." :
+          run.status === "awaiting_approval" ? "This reply is waiting for your approval above. Messages you send now are queued and go out when it finishes." :
+          "AJS is still working on this reply. You can still send: your message is queued and goes out automatically when this reply finishes (or right away if you stop it with ✕)."}
+      </p>}
+      {error && <p role="alert" className="error">{error}</p>}</>}</div>
   </div>;
+}
+
+/** Run details → Context window: the last reply-producing request, from stored events only (no provider calls). */
+function ContextWindowRow({ events, active, provider }: { events: EventRow[]; active: boolean; provider: string }) {
+  const v = contextWindowView(events, { active, provider });
+  if (v.kind === "none") return <span className="muted">No model request yet.</span>;
+  const n = (x: number | null) => (x === null ? <span className="muted">Unavailable</span> : x.toLocaleString());
+  const estimated = v.source !== "provider";
+  const cache = [
+    v.cacheReadTokens ? `${v.cacheReadTokens.toLocaleString()} read from cache` : "",
+    v.cacheWriteTokens ? `${v.cacheWriteTokens.toLocaleString()} written to cache` : "",
+    v.cachedTokens ? `${v.cachedTokens.toLocaleString()} served from the provider's cache` : "",
+  ].filter(Boolean);
+  return (
+    <div className="context-window">
+      <div><b>{n(v.remaining)}</b> input tokens left on the last request</div>
+      <div>
+        {n(v.inputUsed)} of {n(v.inputLimit)} input tokens used{" "}
+        <span className={`pill ${estimated ? "warn" : ""}`}>{SOURCE_LABEL[v.source]}</span>
+        {v.source === "provider_missing_estimate" || v.source === "no_response_estimate" ? null : cache.length ? <span className="muted"> (incl. {cache.join(", ")})</span> : null}
+      </div>
+      <div>
+        {v.contextWindow === null ? <span className="muted">Window unavailable</span> : `${v.contextWindow.toLocaleString()}-token window`} ·{" "}
+        {v.outputReserve === null ? <span className="muted">reply reserve unavailable</span> : `${v.outputReserve.toLocaleString()} reserved for reply`}
+        {v.customBudget !== null && <span className="pill warn">custom budget {v.customBudget.toLocaleString()} tokens</span>}
+      </div>
+      <small className="muted">
+        {v.modelId ? <code>{v.modelId}</code> : "model unavailable"}
+        {v.role ? ` · role ${v.role}` : ""}
+        {v.step !== null ? ` · step ${v.step}` : ""}
+        {v.attempt !== null && v.attempt > 1 ? ` · attempt ${v.attempt}` : ""}
+        {v.session !== null && v.session > 1 ? ` · context session ${v.session} (after compaction)` : ""}
+        {v.status === "in_flight" ? " · in flight" : v.status === "no_response" ? " · no answer received" : ""}
+        {v.summaryCalls ? ` · not counting ${v.summaryCalls} background summary call(s)` : ""}
+        {" · the next message may have a different budget"}
+      </small>
+    </div>
+  );
 }
 
 function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; models: ModelOption[]; reload: () => Promise<void>; onNavigate: (hash: string) => void }) {
@@ -746,6 +1085,8 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
   const active = ACTIVE.has(run.status);
   const pending = approvals.filter((a) => a.status === "pending");
   const [actionError, setActionError] = useState<string | null>(null);
+  // The review that applies to the diff shown now (a review is tied to one exact diff).
+  const currentReview = detail.reviews?.filter((r) => r.diff_hash === detail.diffHash).pop();
 
   const post = async (url: string, body?: unknown) => {
     setActionError(null);
@@ -759,7 +1100,7 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
 
   return (
     <>
-      {active || run.status === "paused" ? <button className="secondary stop-run" onClick={() => post(`/api/runs/${run.id}/cancel`)}>Cancel run</button> : null}
+      {/* Stopping the reply is the ✕ next to Send in the message box (one place, not two). */}
       {run.error && <p className="error">{run.error}</p>}
       <details className="run-disclosure"><summary>Run details <small>{run.model_id}</small></summary>
         <dl className="meta">
@@ -779,6 +1120,8 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
             {run.model_calls} model call(s) to <code>{run.model_id}</code> · {run.input_tokens.toLocaleString()} in / {run.output_tokens.toLocaleString()} out tokens{" "}
             {run.provider === "mock" ? "(estimated by the mock)" : "(reported by the provider)"}
           </dd>
+          <dt>Context window</dt>
+          <dd><ContextWindowRow events={events} active={active} provider={run.provider} /></dd>
           <dt>Cost</dt>
           <dd>
             ${run.cost_usd.toFixed(4)} estimated <span className="muted">— configured prices: {model?.priceSource ?? "unknown"}</span>
@@ -854,7 +1197,7 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
 
       </details>
       {run.status === "paused" &&
-        (["needs_connection", "auth", "quota"].includes(run.pause_kind ?? "") && run.provider !== "mock" ? (
+        (!restricted && ["needs_connection", "auth", "quota"].includes(run.pause_kind ?? "") && run.provider !== "mock" ? (
           <ConnectionPausedCard run={run} onRetry={() => post(`/api/runs/${run.id}/retry`)} onResume={(id) => post(`/api/runs/${run.id}/connection`, { connectionId: id })}>
             <SwitchModel run={run} models={models} onSwitch={(id) => post(`/api/runs/${run.id}/switch-model`, { modelId: id, approved: true })} />
           </ConnectionPausedCard>
@@ -862,6 +1205,7 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
           <PausedCard run={run} models={models} onRetry={() => post(`/api/runs/${run.id}/retry`)} onSwitch={(id) => post(`/api/runs/${run.id}/switch-model`, { modelId: id, approved: true })} />
         ))}
       {actionError && <div className="banner bad">{actionError}</div>}
+      {detail.saveState?.state === "held" && <SaveDecisionCard run={run} state={detail.saveState} review={detail.reviews?.find((r) => r.id === detail.saveState?.reviewId)} onSave={() => post(`/api/runs/${run.id}/save-changes`)} onKeep={() => post(`/api/runs/${run.id}/keep-unsaved`)} />}
 
       {pending.length > 0 && (
         <div className="card approval">
@@ -896,14 +1240,15 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
         </ol>
       </details>
 
-      <details className="run-disclosure"><summary>Proposed changes <small>{changes.length} files</small></summary>
+      <details className="run-disclosure" open={Boolean(currentReview) || undefined}><summary>Proposed changes <small>{changes.length} files</small>{currentReview && <ReviewPill review={currentReview} />}</summary>
         <h2>
           {changes.length > 0 && (
-            <a className="download" href={`/api/runs/${run.id}/patch`}>
+            <a className="download" href={`/api/runs/${run.id}/patch${account ? `?account=${encodeURIComponent(account.id)}` : ""}`}>
               Download .patch
             </a>
           )}
         </h2>
+        {changes.length > 0 && run.source_kind !== "chat" && <ReviewBox run={run} review={currentReview} terminal={!ACTIVE.has(run.status) && run.status !== "paused"} reload={reload} />}
         <p className="muted">
           Compared with the snapshot taken when the run was submitted. Your original folder is untouched; apply the patch with <code>git apply</code> if you want it.
         </p>
@@ -1110,7 +1455,153 @@ function VerificationCard({ orch }: { orch: Orchestration }) {
   );
 }
 
+// ---- Hosted Empty-folder projects: the folder is on the person's own computer -----------------
+
+const syncedKey = (runId: string) => `ajs.folder-synced.${runId}`;
+function readSynced(runId: string): FolderSaveResult | null {
+  try { const v = localStorage.getItem(syncedKey(runId)); return v ? JSON.parse(v) as FolderSaveResult : null; } catch { return null; }
+}
+/** Write one finished reply's files into the person's folder (once per reply; their own edits are kept). */
+async function syncTurnToFolder(runId: string, folder: FileSystemDirectoryHandle): Promise<FolderSaveResult> {
+  const done = readSynced(runId);
+  if (done) return done;
+  const r = await api<{ files: TurnFile[]; tooLarge: boolean }>(`/api/runs/${runId}/turn-files`);
+  if (r.tooLarge) throw new Error("This reply's files are too large to save into your folder directly (over 25 MB). Use Download .zip.");
+  const result = await writeTurnFiles(folder, r.files);
+  try { localStorage.setItem(syncedKey(runId), JSON.stringify(result)); } catch { /* shown once more next time */ }
+  return result;
+}
+
+function LocalFolderSync({ runId, folder, onError }: { runId: string; folder: FileSystemDirectoryHandle | null; onError: (m: string) => void }) {
+  const [result, setResult] = useState<FolderSaveResult | null>(() => readSynced(runId));
+  const [needsClick, setNeedsClick] = useState(false);
+  const zip = `/api/runs/${runId}/project.zip${account ? `?account=${encodeURIComponent(account.id)}` : ""}`;
+  const save = async (ask: boolean) => {
+    if (!folder) return;
+    try {
+      if (!(await folderPermission(folder, ask))) { setNeedsClick(true); return; }
+      setNeedsClick(false);
+      setResult(await syncTurnToFolder(runId, folder));
+    } catch (e) { onError((e as Error).message); }
+  };
+  // Saved automatically when the browser already allows it; otherwise one click (browsers require it).
+  useEffect(() => { if (folder && !result) void save(false); }, [folder, runId]);
+  if (!folder) return <p className="busy-note" role="status">Your project files: <a href={zip}>Download .zip</a> (this browser isn't saving into a folder on your computer).</p>;
+  if (result) return <p className="busy-note" role="status">Saved to your folder “{folder.name}”: {result.written.length} written, {result.deleted.length} deleted{result.conflicts.length ? <> · kept your version of {result.conflicts.join(", ")} (AJS's version is under Proposed changes)</> : null}. <a href={zip}>Download .zip</a></p>;
+  return <p className="busy-note" role="status">{needsClick ? <button type="button" onClick={() => save(true)}>Save this reply's files to “{folder.name}”</button> : "Saving to your folder…"} <a href={zip}>Download .zip</a></p>;
+}
+
+// ---- Portable chat context (Milestone 12) ---------------------------------------------------
+
+function ContextChip({ title, covers, tokens, pending, note, onRemove }: { title: string; covers: string; tokens: number; pending?: boolean; note: string; onRemove: () => void }) {
+  return <div className="context-chip" role="status">
+    <Icon name="upload" />
+    <span><b>Imported context:</b> {title} · {covers} · ~{tokens.toLocaleString()} tokens{pending ? " · refreshes when the pending reply finishes" : ""}<small className="muted"> {note}</small></span>
+    <button type="button" className="icon-button" aria-label="Remove the imported context" title="Remove the imported context" onClick={onRemove}><Icon name="close" /></button>
+  </div>;
+}
+
+function ImportPreviewCard({ preview, onAttach, onCancel }: { preview: PendingImport & { markdown: string; target: string }; onAttach: () => void; onCancel: () => void }) {
+  return <div className="card approval import-preview">
+    <h2>Import context: {preview.title}</h2>
+    <p>Covers {preview.covers} · ~{preview.tokens.toLocaleString()} tokens{preview.redactions ? ` · ${preview.redactions} credential(s) removed` : ""}.</p>
+    <p className="muted">{preview.target === "home" ? "It will be loaded as background into the new chat you start next." : "It is attached to this chat as background for your next messages. Your messages and draft stay as they are."} It is treated as earlier conversation, not as instructions; files it mentions are only available if they are in this chat's project.</p>
+    <pre className="import-text">{preview.markdown.slice(0, 4000)}{preview.markdown.length > 4000 ? "\n…" : ""}</pre>
+    <button onClick={onAttach}>{preview.target === "home" ? "Use in the new chat" : "Attach to this chat"}</button>{" "}
+    <button className="secondary" onClick={onCancel}>Cancel</button>
+  </div>;
+}
+
+// ---- Change reviews (Milestone 11) ---------------------------------------------------------
+
+const VERDICT_LABEL = { pass: "Pass", fail: "Fail", uncertain: "Uncertain" } as const;
+
+/** Next to Send: review THIS message's file changes before they are saved to your folder. */
+function ReviewToggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
+  return <label className={`review-toggle ${on ? "on" : ""}`} title="Before saving this reply's file changes to your folder, the same model reviews the diff (one extra call, counted in this turn's cost). If it finds a problem or is unsure, nothing is saved until you decide.">
+    <input type="checkbox" checked={on} onChange={(e) => onChange(e.target.checked)} /> Review before saving
+  </label>;
+}
+
+function ReviewPill({ review }: { review: ChangeReview }) {
+  if (review.status === "queued" || review.status === "running") return <span className="pill">reviewing…</span>;
+  if (review.status === "failed") return <span className="pill warn">review not completed</span>;
+  const v = review.effective ?? "uncertain";
+  return <span className={`pill verdict-${v}`}>Review: {VERDICT_LABEL[v]}</span>;
+}
+
+/** Beside the diff: the verdict for THIS exact diff, or the button to request one (read-only). */
+function ReviewBox({ run, review, terminal, reload }: { run: RunRow; review?: ChangeReview; terminal: boolean; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pending = review?.status === "queued" || review?.status === "running";
+  const request = async () => {
+    if (busy || pending) return; // one request per click; the server also returns the existing review
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`/api/runs/${run.id}/review`, { method: "POST" });
+      await reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const v = review?.effective ?? null;
+  return <div className={`review-box ${review?.status === "done" && v ? `verdict-${v}` : ""}`}>
+    <div className="review-head">
+      <b>Change review</b>
+      {review?.status === "done" && v && <span className={`pill verdict-${v}`}>{VERDICT_LABEL[v]}</span>}
+      {review?.status === "done" && review.verdict && review.verdict !== v && <span className="muted">(the judge said {VERDICT_LABEL[review.verdict]})</span>}
+      {(!review || review.status === "failed") && (
+        <button type="button" className="secondary" disabled={busy || !terminal} onClick={request} title={terminal ? "One read-only review by this turn's model: it never changes any file." : "Available when the reply has finished."}>
+          {busy ? "Requesting…" : review?.status === "failed" ? "Try the review again" : "Review changes"}
+        </button>
+      )}
+      {pending && <span className="muted">Reviewing this diff with <code>{run.model_id}</code>…</span>}
+    </div>
+    {!review && <p className="muted">Optional: the turn's model reads your request, this diff, its own final reply and the check results, and says Pass, Fail or Uncertain. One extra call, counted in this turn's cost{run.provider === "mock" ? " (scripted mock judge, $0)" : ""}. Nothing on disk changes.</p>}
+    {review?.status === "failed" && <p className="error">The review could not be completed: {review.error}</p>}
+    {review?.status === "done" && <>
+      <p>{review.explanation}</p>
+      {review.evidence.length > 0 && <ul className="review-evidence">{review.evidence.map((e, i) => <li key={i}>{e.file && <code>{e.file}</code>} {e.note}</li>)}</ul>}
+      {review.notes.length > 0 && <ul className="review-notes">{review.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>}
+      <small className="muted">
+        {review.source === "team_reviewer" ? "From the Team reviewer, which reviewed exactly this diff (no extra call)." : `Judged by ${review.model_id ?? run.model_id} · ${review.calls} call(s) · ${review.input_tokens.toLocaleString()} in / ${review.output_tokens.toLocaleString()} out tokens · $${review.cost_usd.toFixed(4)}`}
+        {" · "}{review.trigger === "before_save" ? "requested before saving" : "requested after the reply (read-only)"}
+        {" · failed checks and save conflicts are facts: a Pass never overrides them"}
+      </small>
+    </>}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
+/** The reviewed changes were not saved: the user decides (both choices keep them in Proposed changes and the patch). */
+function SaveDecisionCard({ run, state, review, onSave, onKeep }: { run: RunRow; state: SaveState; review?: ChangeReview; onSave: () => Promise<void>; onKeep: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const act = async (fn: () => Promise<void>) => { setBusy(true); try { await fn(); } finally { setBusy(false); } };
+  return <div className="card approval save-decision">
+    <h2>Changes not saved to your folder yet</h2>
+    <p>{state.reason}</p>
+    {review?.status === "done" && review.evidence.length > 0 && <ul className="review-evidence">{review.evidence.slice(0, 4).map((e, i) => <li key={i}>{e.file && <code>{e.file}</code>} {e.note}</li>)}</ul>}
+    <p className="muted">Look at them under Proposed changes. Saving writes only files you haven't changed in <code>{run.output_dir}</code> since this reply started; your own edits are always kept.</p>
+    <button disabled={busy} onClick={() => act(onSave)}>Save to folder</button>{" "}
+    <button disabled={busy} className="secondary" onClick={() => act(onKeep)}>Keep unsaved</button>
+  </div>;
+}
+
 function PausedCard({ run, models, onRetry, onSwitch }: { run: RunRow; models: ModelOption[]; onRetry: () => void; onSwitch: (id: string) => void }) {
+  if (run.pause_kind === "save_folder") {
+    return (
+      <div className="card approval">
+        <h2>Paused: the project's save folder isn't available</h2>
+        <p>{run.paused_reason}</p>
+        <p className="muted">Nothing was sent to any model for this message yet. Earlier messages and their results are unchanged.</p>
+        <button onClick={onRetry}>Retry</button>
+      </div>
+    );
+  }
   return (
     <div className="card approval">
       <h2>Paused: the pinned model can't continue right now</h2>
@@ -1199,6 +1690,68 @@ function EventLine({ event, onCompare }: { event: EventRow; onCompare?: (checkpo
   switch (event.type) {
     case "waiting_for_connection":
       return <span className="warn">Waiting for you to connect {p.provider}: {p.reason}. The task, provider and model are kept.</span>;
+    case "chat_history_prepared": {
+      const calls = Number(p.summaryCalls ?? 0);
+      return (
+        <span>
+          <b>Earlier messages for {String(p.receivingModel)}:</b>{" "}
+          {Number(p.summarizedTurns) ? `${p.summarizedTurns} in the chat's summary${p.summaryReused ? " (reused)" : ""} + ` : ""}
+          {String(p.verbatimTurns)} verbatim · ~{String(p.historyTokens)} of {String(p.inputLimit)} input tokens
+          {calls ? ` · ${calls} summary call${calls === 1 ? "" : "s"} (${String(p.summaryInputTokens)} in / ${String(p.summaryOutputTokens)} out tokens, $${Number(p.summaryCostUsd).toFixed(4)})${Number(p.newlyCovered) ? `, ${p.newlyCovered} more message(s) summarized` : ""}${p.condensed ? ", summary condensed to fit" : ""}` : " · no summary calls"}
+        </span>
+      );
+    }
+    case "chat_summary_call":
+      return p.phase === "failed"
+        ? <span className="warn">Summary call {String(p.call)} failed: {String(p.error)}</span>
+        : p.phase === "done"
+          ? <span>Summary call {String(p.call)}: {String(p.inputTokens)} in / {String(p.outputTokens)} out tokens, ${Number(p.costUsd).toFixed(4)}</span>
+          : <span className="muted">Summary call {String(p.call)} started (~{String(p.estimatedInputTokens)} input tokens)</span>;
+    case "chat_summary_saved":
+      return <span>Chat summary saved (version {String(p.version)}): covers the first {String(p.coveredTurns)} message(s).</span>;
+    case "chat_summary_outcome_unknown":
+      return <span className="warn"><b>Unknown outcome:</b> {String(p.note)}</span>;
+    case "chat_summary_conflict":
+      return <span className="muted">{String(p.note)}</span>;
+    case "chat_history_failed":
+      return <span className="error"><b>Couldn't prepare the earlier messages:</b> {String(p.error)} {String(p.note)}</span>;
+    case "message_queued":
+      return <span><b>Message queued</b> (#{String(p.position)}): it is sent automatically when this reply finishes.</span>;
+    case "queued_message_sent":
+      return <span><b>Queued message sent</b>: you sent it while the previous reply was running; it went out when that reply finished ({String(p.afterStatus).replace(/_/g, " ")}).</span>;
+    case "saved_to_folder": {
+      const list = (k: string) => (p[k] as string[] | undefined) ?? [];
+      return (
+        <span className={list("conflicts").length ? "warn" : undefined}>
+          <b>Saved to your folder</b> <code>{String(p.outputDir)}</code>: {list("written").length} written, {list("deleted").length} deleted
+          {list("unchanged").length ? `, ${list("unchanged").length} already up to date` : ""}
+          {list("conflicts").length ? <>. <b>Not overwritten</b> (you changed them there after this turn started, or they couldn't be written): {list("conflicts").map((c) => <code key={c}>{c}</code>).reduce<ReactNode[]>((a, c, i) => (i ? [...a, ", ", c] : [c]), [])}. Your version stays in the folder; AJS's version is under Proposed changes and in the downloadable patch.</> : ""}
+          {list("skipped").length ? `. Links skipped: ${list("skipped").join(", ")}` : ""}
+        </span>
+      );
+    }
+    case "change_review_requested":
+      return <span><b>Review of the changes requested</b> ({String(p.files)} file(s)). {String(p.note)}</span>;
+    case "change_review_started":
+      return <span>Reviewing {String(p.files)} changed file(s) with <code>{String(p.modelId)}</code>. {String(p.note)}</span>;
+    case "change_review_finished":
+      return <span className={p.effective === "pass" ? "" : "warn"}><b>Change review: {VERDICT_LABEL[(p.effective as "pass") ?? "uncertain"]}</b>{p.verdict !== p.effective ? ` (judge said ${VERDICT_LABEL[(p.verdict as "pass") ?? "uncertain"]})` : ""} — {String(p.explanation)}{p.source === "team_reviewer" ? " (Team reviewer's verdict reused, no call)" : ` · ${String(p.calls)} call(s), $${Number(p.costUsd ?? 0).toFixed(4)}`}</span>;
+    case "change_review_failed":
+      return <span className="warn"><b>Change review not completed:</b> {String(p.error)}</span>;
+    case "change_review_skipped":
+      return <span className="muted">No change review: {String(p.reason)}</span>;
+    case "change_review_outcome_unknown":
+      return <span className="warn">{String(p.note)}</span>;
+    case "save_held":
+      return <span className="warn"><b>Not saved to your folder:</b> {String(p.reason)}</span>;
+    case "save_declined":
+      return <span>{String(p.note)}</span>;
+    case "save_folder_snapshot":
+      return <span><b>Started from your save folder</b> <code>{String(p.outputDir)}</code> as it is now: {String(p.files)} file(s), including any edits you made there.</span>;
+    case "save_folder_unavailable":
+      return <span className="error"><b>Save folder unavailable:</b> {String(p.error)}</span>;
+    case "save_to_folder_failed":
+      return <span className="warn"><b>Could not save to your folder</b> <code>{String(p.outputDir)}</code>: {String(p.error)}. {String(p.effect)}</span>;
     case "model_switched_in_chat":
       return (
         <span className="warn">

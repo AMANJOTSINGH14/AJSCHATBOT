@@ -16,7 +16,7 @@ import { createApp } from "../src/server/app";
 import { enqueueRun, planRoute } from "../src/server/runService";
 import { getRun, listEvents, openDb, SCHEMA_VERSION, type Db } from "../src/store/db";
 import { startWorker, type WorkerHandle } from "../src/worker/worker";
-import { FakeSandbox, FIXTURES, rmrf, tmpDir, waitFor } from "./helpers";
+import { FakeSandbox, FIXTURES, rmrf, tmpDir, waitFor, emptyProject } from "./helpers";
 
 // Milestone 9 acceptance: provider connections, account sign-in, free-tier models.
 // Every provider and auth server is a FAKE speaking the documented wire format
@@ -183,7 +183,7 @@ describe("first launch with zero credentials", () => {
       expect(byId.anthropic.account.unavailableReason).toMatch(/Not set up on this install/);
       expect(byId.anthropic.accountNote).toMatch(/personal Claude subscription .* not offered/);
 
-      const r = await w.post("/api/runs", { task: "Look around and write NOTES.md", source: { kind: "empty" }, modelId: "mock-explore-v1" });
+      const r = await w.post("/api/runs", { task: "Look around and write NOTES.md", source: emptyProject(), modelId: "mock-explore-v1" });
       expect((await w.done(r.body.runId))!.status).toBe("succeeded");
       expect(w.net.requests).toHaveLength(0); // no provider was contacted
     } finally {
@@ -453,7 +453,7 @@ describe("adding OpenAI or Anthropic keys later", () => {
       const plan = store.beginAccount("openai", "chatgpt_plan");
       store.update(plan.id, { status: "ready", models: ["gpt-6.2-sol"] });
       store.setSecret(plan.id, { accessToken: "tok", refreshToken: "ref", expiresAt: Date.now() + 3_600_000 });
-      const prior = await w.post("/api/runs", { task: "Look around and write NOTES.md", source: { kind: "empty" }, modelId: "mock-explore-v1" });
+      const prior = await w.post("/api/runs", { task: "Look around and write NOTES.md", source: emptyProject(), modelId: "mock-explore-v1" });
       await w.done(prior.body.runId);
 
       expect((await w.post("/api/connections/openai/key", { key: "sk-later-openai-key-01" })).status).toBe(201);
@@ -683,7 +683,7 @@ describe("upgrade from schema v7", () => {
     let db = openDb(paths.dbFile);
     process.env.OPENAI_API_KEY = "sk-env-openai-key-777";
     const { runId } = enqueueRun(db, paths, runBody("gpt-6.2-sol"));
-    db.exec(`DROP TABLE connections; DROP TABLE app_settings; ALTER TABLE runs DROP COLUMN connection_id; ALTER TABLE runs DROP COLUMN pause_kind;`);
+    db.exec(`DROP TABLE connections; DROP TABLE app_settings; ALTER TABLE runs DROP COLUMN connection_id; ALTER TABLE runs DROP COLUMN pause_kind; ALTER TABLE runs DROP COLUMN output_dir;`);
     db.pragma("user_version = 7");
     const before = db.prepare(`SELECT task, settings, data_policy, route, model_id FROM runs WHERE id=?`).get(runId);
     db.close();

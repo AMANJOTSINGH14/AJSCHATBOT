@@ -45,10 +45,11 @@ export interface BranchStart {
 export function buildBranchState(
   checkpoint: RunState,
   kind: HandoffKind,
-  ctx: { task: string; ledger: Constraint[]; workspaceRoot: string },
+  ctx: { task: string; ledger: Constraint[]; workspaceRoot: string; history?: string | null },
 ): BranchStart {
   const session = (checkpoint.session ?? 1) + 1;
-  const prefix = sessionPrefix({ task: ctx.task, ledger: ctx.ledger, workspaceRoot: ctx.workspaceRoot });
+  const taskMessage = checkpoint.messages.find((m) => m.role === "user" && m.attachment);
+  const prefix = sessionPrefix({ attachment: taskMessage?.role === "user" ? taskMessage.attachment : undefined, task: ctx.task, ledger: ctx.ledger, workspaceRoot: ctx.workspaceRoot, history: ctx.history });
   const header = `[Context session ${session}] HANDOFF (${HANDOFF_LABEL[kind]}). You are continuing a task from a checkpoint. The workspace is exactly as it was at that point.`;
   let handoff: Message[];
   switch (kind) {

@@ -10,9 +10,10 @@ import type { RunJournal, RunState } from "./journal";
 import { mergeRoleChanges, type MergeResult } from "./merge";
 import { normaliseRelPath } from "./paths";
 import type { RunSettings } from "./policy";
+import { isFileWrite } from "./tools";
 import type { ModelProvider, Pricing, TokenUsage } from "./types";
 import { detectTestSetup, isTestPath, runVerification, summarizeChecks, verdictOf, type CheckResult, type Verdict } from "./verify";
-import { buildPatch, copyTree, diffWorkspace, walkFiles } from "./workspace";
+import { buildPatch, copyTree, diffWorkspace, sha256, walkFiles } from "./workspace";
 
 // The orchestrator decides HOW a task runs. Read runTask() first.
 //
@@ -90,6 +91,8 @@ export interface OrchestrationState {
   merge?: MergeResult;
   checks?: CheckResult[];
   review?: Review;
+  /** sha256 of the full unified diff the Team reviewer saw, so a later review of the SAME diff can reuse its verdict. */
+  reviewedDiffHash?: string;
   repair?: { reasons: string[] };
   finalChecks?: CheckResult[];
   verdict?: Verdict;
@@ -127,6 +130,9 @@ export interface TaskOptions {
   mcp?: McpTools;
   /** "Just chat": one conversational agent, no project, no tools, nothing to verify. */
   chatOnly?: boolean;
+  attachment?: import("./attachments").Attachment;
+  /** Earlier messages of this chat, prepared for this model (Milestone 10); given to every role. */
+  history?: { block: string | null; minimal?: string | null };
 }
 
 export interface TaskOutcome {
@@ -177,7 +183,7 @@ export function chooseStrategy(task: string, workspace: string, requested: RunSe
 // ---------------------------------------------------------------------------
 
 const READ_TOOLS = ["list_files", "search_files", "read_file", "get_reference"];
-const WRITE_TOOLS = [...READ_TOOLS, "write_file", "edit_file", "run_command"];
+const WRITE_TOOLS = [...READ_TOOLS, "write_file", "edit_file", "replace_file", "run_command"];
 
 function roleSpec(role: RoleName, context: string[], testSetup: string): RoleSpec {
   switch (role) {
@@ -252,7 +258,7 @@ export function roleHook(role: RoleName, allowedTools: string[] | undefined, pro
     if (allowedTools && !allowedTools.includes(call.name) && !call.name.startsWith("mcp__")) {
       return { decision: "deny", reason: `The ${role} role may not use ${call.name}.` };
     }
-    if (call.name !== "write_file" && call.name !== "edit_file") return undefined;
+    if (!isFileWrite(call.name)) return undefined;
     const p = typeof call.args.path === "string" ? normaliseRelPath(call.args.path) : "";
     if (protectedTests.has(p)) {
       return { decision: "deny", reason: `${p} is a pre-existing test file; no role may modify it (it is an independent check).` };
@@ -394,6 +400,8 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
       onBoundary: role === "main" && !opts.chatOnly ? opts.onCheckpoint : undefined,
       mcp: opts.chatOnly ? undefined : opts.mcp,
       chatOnly: opts.chatOnly,
+      attachment: opts.attachment,
+      history: opts.history,
       onEvent: (e) => emit(e.type, tag ? { ...e.payload, role } : e.payload),
     });
     const rec: RoleRecord = {
@@ -504,6 +512,7 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
 
     if (st.phase === "review") {
       const diff = buildPatch(diffWorkspace(opts.baseline, opts.workspace));
+      st.reviewedDiffHash = sha256(diff);
       const context = [
         `Acceptance criteria:\n${st.plan!.criteria.map((c) => `- ${c.id} [${c.check}] ${c.requirement}`).join("\n")}`,
         `Combined change (unified diff):\n${diff.slice(0, 40_000)}`,

@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { attachmentTokens, supportsAttachments, type AttachmentInfo } from "../core/attachments";
+import { validateAttachment, requireAttachmentSupport, saveAttachment } from "../store/attachments";
 import path from "node:path";
 import type { AppPaths } from "../config";
 import { buildLedger, type Constraint } from "../core/constraints";
@@ -12,18 +14,23 @@ import { modelCatalog } from "../core/models";
 import { DEFAULT_SETTINGS, type RunSettings } from "../core/policy";
 import { estimateTokensLocal, loadRoutingConfig, routeTask, type RouteDecision, type RoutingConfig } from "../core/router";
 import { TOOL_SPECS } from "../core/tools";
+import { checkOutputDir, createOutputDir, type OutputDirCheck } from "../core/outputDir";
 import { inspectSource, prepareRunDirs } from "../core/workspace";
 import { appendEvent, benchmarkSummaries, getRun, insertRun, type Db } from "../store/db";
 import { resumeWithConnection, retryPausedRun, SqliteJournal, switchPausedRunModel } from "../store/queue";
 import { catalogWith, connectionForModel, findModelWith } from "../connections/catalog";
 import { ConnectionStore } from "../connections/store";
+import { attachImport, knownSecrets, prepareImport, type ImportInput } from "./contextService";
 
 // Turns a "Run" request into a queued job. The worker does the rest.
 // The source is snapshotted NOW: later edits to the user's folder don't affect the run,
 // and the user's folder is never written to.
 
-/** "chat" = Just chat: a conversation with no project, no files and no tools. */
-export type SourceInput = { kind: "fixture"; name: string } | { kind: "path"; path: string } | { kind: "empty" } | { kind: "chat" };
+/**
+ * "chat" = Just chat: a conversation with no project, no files and no tools.
+ * "empty" = a new project: `outputDir` (required) is the folder the user chose; each finished turn is saved there.
+ */
+export type SourceInput = { kind: "fixture"; name: string } | { kind: "path"; path: string } | { kind: "empty"; outputDir: string } | { kind: "chat" };
 
 export interface EnqueueInput {
   task: string;
@@ -35,6 +42,14 @@ export interface EnqueueInput {
   dataPolicy?: Partial<DataPolicy>;
   /** Extra rules, one per line (e.g. "Do not edit legacy/."). Pinned in the constraint ledger with source "rules". */
   rules?: string;
+  /**
+   * Milestone 11: review THIS turn's file changes with the run's model before they are saved to the
+   * folder (Empty-folder projects only; the only turns that save files automatically). Off by default.
+   */
+  reviewBeforeSave?: boolean;
+  /** Milestone 12: context to load as background into this NEW chat (a stored snapshot, or the contents of an exported file). */
+  importedContext?: ImportInput;
+  attachment?: unknown;
 }
 
 export function sanitizePolicy(input: Partial<DataPolicy> | undefined, config: RoutingConfig): DataPolicy {
@@ -66,6 +81,7 @@ export function planRoute(
   paths: AppPaths,
   input: EnqueueInput,
   continuation?: ChatContinuation,
+  file?: AttachmentInfo,
 ): { decision: RouteDecision; policy: DataPolicy; settings: RunSettings; source: ResolvedSource; constraints: Constraint[]; connection: RunConnectionInfo } {
   const task = String(input.task ?? "").trim();
   if (!task) throw new Error("Task must not be empty.");
@@ -77,13 +93,14 @@ export function planRoute(
   const settings = sanitizeSettings(input.settings);
   const policy = sanitizePolicy(input.dataPolicy, config);
   const connections = new ConnectionStore(db, paths.dataDir);
+  if (file && input.modelId !== "auto") requireAttachmentSupport(findModelWith(connections, input.modelId)?.provider);
   const decision = routeTask({
     task,
     selection: String(input.modelId || "auto"),
-    estimatedInputTokens: estimateFirstRequestTokens(task, source.dir),
+    estimatedInputTokens: estimateFirstRequestTokens(task, source.dir) + attachmentTokens(file),
     settings,
     policy,
-    catalog: catalogWith(connections),
+    catalog: catalogWith(connections).filter(m => !file || supportsAttachments(m.provider)),
     connections: (m) => connectionForModel(connections, m, continuation?.connectionId),
     // Only results from the current fixture + grader versions are comparable; mock rows never count for live routing.
     benchmarks: benchmarkSummaries(db, safeCurrentVersions()),
@@ -131,6 +148,8 @@ interface ChatContinuation {
   source: ResolvedSource;
   connectionId?: string;
   message: string;
+  /** The worker assembles the earlier conversation for the answering model when this turn starts (Milestone 10). */
+  chatHistory?: boolean;
 }
 
 interface ResolvedSource {
@@ -138,10 +157,25 @@ interface ResolvedSource {
   kind: SourceInput["kind"];
   label: string;
   note: string | null;
+  /** Where finished turns are saved ("empty" projects only). */
+  outputDir?: string;
+  /** Set when the save folder still has to be created (first turn only). */
+  outputCheck?: OutputDirCheck;
 }
 
 function resolveSource(paths: AppPaths, source: SourceInput): ResolvedSource {
-  if (source.kind === "empty") return { dir: null, kind: "empty", label: "(empty folder)", note: null };
+  if (source.kind === "empty") {
+    // Mandatory: a new project must have a place to be saved before the chat starts.
+    const check = checkOutputDir((source as { outputDir?: unknown }).outputDir, paths.dataDir);
+    return {
+      dir: null,
+      kind: "empty",
+      label: check.dir,
+      note: `New project. Each finished turn is saved to ${check.dir}${check.exists ? "" : " (created when the chat starts)"}.`,
+      outputDir: check.dir,
+      outputCheck: check,
+    };
+  }
   if (source.kind === "chat") return { dir: null, kind: "chat", label: "Just chat (no project)", note: "A conversation only: no files, no tools, no sandbox." };
   if (source.kind === "fixture") {
     if (!listFixtures(paths).includes(source.name)) throw new Error(`Unknown sample project "${source.name}".`);
@@ -194,34 +228,48 @@ export function sanitizeSettings(input: Partial<RunSettings> = {}): RunSettings 
 
 export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continuation?: ChatContinuation): { runId: string; workspace: string; baseline: string; route: RouteDecision & { connection: RunConnectionInfo } } {
   const task = String(input.task ?? "").trim();
-  const { decision, policy, settings, source, constraints, connection } = planRoute(db, paths, input, continuation);
+  const file = input.attachment == null ? undefined : validateAttachment(input.attachment, knownSecrets(db, paths));
+  const { decision, policy, settings, source, constraints, connection } = planRoute(db, paths, input, continuation, file);
   const model = findModelWith(new ConnectionStore(db, paths.dataDir), decision.modelId)!;
 
+  // Checked before anything is created, so a bad import never leaves a half-made chat.
+  const imported = input.importedContext && !continuation ? prepareImport(db, paths, input.importedContext) : undefined;
+  if (input.reviewBeforeSave === true && !source.outputDir) {
+    throw new Error("“Review before saving” applies only to Empty-folder projects: they are the only ones whose changes are saved to your folder automatically. Use “Review changes” after the reply instead.");
+  }
+  // The save folder is checked again here (planRoute) and only now created, once the chat really starts.
+  if (source.outputCheck) createOutputDir(source.outputCheck);
   const runId = newRunId();
   const runDir = path.join(paths.runsDir, runId);
   const { baseline, workspace } = prepareRunDirs(source.dir, runDir);
-  insertRun(db, {
-    id: runId,
-    task,
-    source_kind: source.kind,
-    source_label: source.label,
-    source_note: source.note,
-    model_id: model.id,
-    provider: model.provider,
-    settings: JSON.stringify(settings),
-    run_dir: runDir,
-    baseline,
-    workspace,
-    route: JSON.stringify({ ...decision, connection }),
-    data_policy: JSON.stringify(policy),
-    constraints: JSON.stringify(constraints),
-    rules: String(input.rules ?? "").trim() || null,
-    // Pinned to ONE connection. A provider that isn't connected yet: the run waits, paused, task kept.
-    connection_id: connection.connectionId ?? null,
-    ...(connection.needsConnection
-      ? { status: "paused", pause_kind: "needs_connection", paused_reason: `${connection.reason}. Connect it, then resume: the run starts from its checkpoint with the same provider and model.` }
-      : {}),
-  });
+  db.transaction(() => {
+    insertRun(db, {
+      id: runId,
+      task,
+      source_kind: source.kind,
+      source_label: source.label,
+      source_note: source.note,
+      model_id: model.id,
+      provider: model.provider,
+      settings: JSON.stringify(settings),
+      run_dir: runDir,
+      baseline,
+      workspace,
+      route: JSON.stringify({ ...decision, connection }),
+      data_policy: JSON.stringify(policy),
+      constraints: JSON.stringify(constraints),
+      rules: String(input.rules ?? "").trim() || null,
+      // Pinned to ONE connection. A provider that isn't connected yet: the run waits, paused, task kept.
+      connection_id: connection.connectionId ?? null,
+      output_dir: source.outputDir ?? null,
+      chat_history: continuation?.chatHistory || imported ? JSON.stringify({ state: "pending" }) : null,
+      review_before_save: input.reviewBeforeSave === true ? 1 : 0,
+      ...(connection.needsConnection
+        ? { status: "paused", pause_kind: "needs_connection", paused_reason: `${connection.reason}. Connect it, then resume: the run starts from its checkpoint with the same provider and model.` }
+        : {}),
+    });
+    if (file) saveAttachment(db, "run_id", runId, file);
+  }).immediate();
   appendEvent(db, runId, {
     type: "run_queued",
     payload: { source: source.label, sourceKind: source.kind, note: source.note, modelId: model.id, settings },
@@ -244,6 +292,7 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
       note: "Decided locally; the task was not sent to any provider to choose.",
     },
   });
+  if (imported) attachImport(db, runId, imported);
   return { runId, workspace, baseline, route: { ...decision, connection } };
 }
 
@@ -307,6 +356,7 @@ export function switchRunModel(db: Db, runId: string, modelId: string, approved:
     config,
     ...(store ? { connections: (m: Parameters<typeof connectionForModel>[1]) => connectionForModel(store, m) } : {}),
   });
+  if (db.prepare("SELECT 1 FROM attachments WHERE run_id=?").get(runId)) requireAttachmentSupport(decision.provider);
   if (decision.needsConnection) throw new Error(`${modelId}'s provider is not connected. Connect it first; a switch never connects anything by itself.`);
   const target = store ? connectionForModel(store, findModelWith(store, modelId)!) : undefined;
   decision.explanation = `Switched from ${run.model_id} to ${modelId} with your explicit approval after ${run.model_id} became unavailable. ${decision.explanation}`;

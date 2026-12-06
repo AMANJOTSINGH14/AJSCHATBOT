@@ -37,7 +37,7 @@ export class AnthropicProvider implements ModelProvider {
   }
 
   buildParams(request: ModelRequest): Anthropic.MessageCreateParamsNonStreaming {
-    const { system, messages } = toAnthropicMessages(request.messages, this.modelId);
+    const { system, messages } = toAnthropicMessages(request.messages, this.modelId, request.attachmentData);
     const params: Anthropic.MessageCreateParamsNonStreaming = {
       model: this.modelId,
       max_tokens: this.opts.maxOutputTokens,
@@ -87,7 +87,7 @@ export class AnthropicProvider implements ModelProvider {
 /** tool_use ids must match ^[a-zA-Z0-9_-]+$; ids from other providers are sanitised consistently. */
 const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_");
 
-export function toAnthropicMessages(messages: Message[], modelId: string): { system: string; messages: Anthropic.MessageParam[] } {
+export function toAnthropicMessages(messages: Message[], modelId: string, data?: string): { system: string; messages: Anthropic.MessageParam[] } {
   const system = messages.flatMap((m) => (m.role === "system" ? [m.content] : [])).join("\n\n");
   const out: Anthropic.MessageParam[] = [];
   let pending: Anthropic.ContentBlockParam[] = [];
@@ -97,7 +97,16 @@ export function toAnthropicMessages(messages: Message[], modelId: string): { sys
   };
   for (const m of messages) {
     if (m.role === "system") continue;
-    if (m.role === "user") pending.push({ type: "text", text: m.content });
+    if (m.role === "user") {
+      pending.push({ type: "text", text: m.content });
+      if (m.attachment) {
+        if (!data) throw new Error("Attachment bytes are missing.");
+        const mime = m.attachment.mimeType;
+        pending.push(mime === "application/pdf"
+          ? { type: "document", source: { type: "base64", media_type: mime, data } }
+          : { type: "image", source: { type: "base64", media_type: mime, data } });
+      }
+    }
     else if (m.role === "tool") {
       pending.push({ type: "tool_result", tool_use_id: safeId(m.result.callId), content: m.result.output || "(no output)", is_error: !m.result.ok });
     } else {
@@ -134,8 +143,12 @@ export function fromAnthropicResponse(response: Anthropic.Message, modelId: stri
     text,
     toolCalls,
     usage: {
+      // Everything the request occupied in the window: uncached input + cache writes + cache reads.
       inputTokens: u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
       outputTokens: u.output_tokens,
+      inputSource: typeof u.input_tokens === "number" ? "provider" : "missing",
+      ...(u.cache_read_input_tokens ? { cacheReadTokens: u.cache_read_input_tokens } : {}),
+      ...(u.cache_creation_input_tokens ? { cacheWriteTokens: u.cache_creation_input_tokens } : {}),
     },
     raw: { provider: "anthropic", modelId, data: response.content },
   };

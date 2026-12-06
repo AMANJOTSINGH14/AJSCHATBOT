@@ -52,6 +52,30 @@ const METHOD_LABEL: Record<Connection["method"], string> = {
   google_oauth: "Google sign-in",
 };
 
+/** Sign out of an account / remove a key. The wording says exactly what is (and isn't) undone. */
+function disconnectText(p: ProviderView, c: Connection): { button: string; confirm: string } {
+  const after = "Any reply using it stops before its next model call; it pauses and you can resume it with another connection.";
+  if (c.status === "pending") return { button: "Cancel", confirm: `Cancel this ${p.name} connection that was never completed?` };
+  if (c.method === "api_key") {
+    return {
+      button: "Remove key",
+      confirm: `Remove this ${p.name} API key from AJS?
+
+AJS deletes it from its encrypted store and never uses it again. ${after}
+
+The key itself stays valid at ${p.name}: if it may have leaked, also delete it on ${p.keyUrl}.`,
+    };
+  }
+  return {
+    button: "Sign out",
+    confirm: `Sign out of ${METHOD_LABEL[c.method]} (${c.account ?? c.label})?
+
+AJS deletes its stored sign-in tokens and never uses this account again. ${after}
+
+To also withdraw AJS's access on the ${p.name} side, remove it in your account's connected-apps settings.`,
+  };
+}
+
 export function useConnections(): [ConnectionsData | null, () => Promise<void>] {
   const [data, setData] = useState<ConnectionsData | null>(null);
   const reload = async () => setData(await api<ConnectionsData>("/api/connections"));
@@ -116,7 +140,7 @@ function ProviderCard({ provider: p, onChanged, runId }: { provider: ProviderVie
   return (
     <details className="card provider-card">
       <summary>
-        {p.name} {ready.length ? <span className="pill ok">connected</span> : <span className="pill">not connected</span>}
+        {p.name} {ready.length ? <span className="pill ok">connected · {[...new Set(ready.map((c) => METHOD_LABEL[c.method]))].join(" + ")}</span> : <span className="pill">not connected</span>}
       </summary>
       {p.connections.length > 0 && (
         <table className="facts">
@@ -157,10 +181,18 @@ function ProviderCard({ provider: p, onChanged, runId }: { provider: ProviderVie
                         </button>
                       </>
                     )}
-                    {c.source === "settings" && (
-                      <button className="link" onClick={() => act(() => api(`/api/connections/${c.id}`, { method: "DELETE" }))}>
-                        Remove
+                    {c.source === "settings" ? (
+                      <button
+                        className="secondary disconnect"
+                        onClick={() => {
+                          const t = disconnectText(p, c);
+                          if (window.confirm(t.confirm)) act(() => api(`/api/connections/${c.id}`, { method: "DELETE" }));
+                        }}
+                      >
+                        {disconnectText(p, c).button}
                       </button>
+                    ) : (
+                      <span className="muted">From the <code>.env</code> file: to remove it, delete the <code>{p.keyEnv}</code> line there and restart AJS.</span>
                     )}
                   </div>
                 </td>

@@ -71,7 +71,12 @@ export class OpenAICompatProvider implements ModelProvider {
     return {
       text: choice.message.content ?? "",
       toolCalls,
-      usage: { inputTokens: res.usage?.prompt_tokens ?? 0, outputTokens: res.usage?.completion_tokens ?? 0 },
+      usage: {
+        inputTokens: res.usage?.prompt_tokens ?? 0,
+        outputTokens: res.usage?.completion_tokens ?? 0,
+        inputSource: typeof res.usage?.prompt_tokens === "number" ? "provider" : "missing",
+        ...(res.usage?.prompt_tokens_details?.cached_tokens ? { cachedTokens: res.usage.prompt_tokens_details.cached_tokens } : {}),
+      },
     };
   }
 }

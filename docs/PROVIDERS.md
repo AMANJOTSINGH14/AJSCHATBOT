@@ -8,6 +8,8 @@ AJS connects to model providers in two ways: **API keys**, and **official accoun
 
 ## The connection rule (every provider)
 
+Chat attachments use the selected connection. The Gemini, OpenAI Responses and Claude Messages adapters send image and PDF content directly in the request. The two Groq GPT-OSS models accept text only. Attachment verification used simulated Gemini HTTP and OpenAI/Claude request serialization. OpenAI documents image and file inputs for eligible ChatGPT-plan models. [ChatGPT-plan input support](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+
 1. **Connections:** a provider can have an API key, an account connection, or both. You can add a key at any time; adding one never removes an account connection.
 2. **Default connection:** when a provider has both, you choose which is the default. New runs use the default. A run is pinned to the connection it started with.
 3. **Selected provider not connected yet:** the run is created and paused (task, provider, model and checkpoint kept). It offers, in order:
@@ -25,7 +27,7 @@ AJS connects to model providers in two ways: **API keys**, and **official accoun
 | Option | Status in AJS | Billed to |
 |---|---|---|
 | **Use an OpenAI API key** | Supported (`OPENAI_API_KEY` or Settings) | Your OpenAI API account (pay as you go) |
-| **Continue with ChatGPT** | Implemented per the documented open-source/local-app flow. **Preview; not verified with a real account.** | Your ChatGPT plan allowance (Go, Plus, Pro, Business), not API billing |
+| **Continue with ChatGPT** | Implemented per the documented open-source/local-app flow. **Preview.** Sign-in verified with a real account on 2026-12-05 (dynamic registration accepted, plan usage approved, 8 plan models listed); a model reply through the plan was not yet tested. | Your ChatGPT plan allowance (Go, Plus, Pro, Business), not API billing |
 
 **API key page:** https://platform.openai.com/api-keys
 
@@ -198,16 +200,16 @@ Without all four, the option stays hidden and Settings explains why.
 |---|---|---|
 | Zero credentials: everything offered, mock demo works | yes | n/a |
 | OpenAI API key → inference | yes (contract tests) | **no** |
-| Continue with ChatGPT → plan usage → the paused run resumes | yes: authorize parameters, token exchange, scope check, model list, streamed `store:false` requests without `max_output_tokens` | **no**: dynamic registration has never been tried against OpenAI |
+| Continue with ChatGPT → plan usage → the paused run resumes | yes: authorize parameters, token exchange, scope check, model list, streamed `store:false` requests without `max_output_tokens` | **yes** (2026-12-05, the user's own account): registration accepted, plan-usage scope granted, 8 models listed; real model calls succeeded through the plan (`gpt-6.2-sol` chats, `gpt-6-luna` project runs with tool calls). When the plan's limit for outside apps ran out, the run paused with `subscription_sharing_usage_limit_exceeded` as designed. |
 | ChatGPT identity-only sign-in / denied consent / rejected registration | yes: inference stays disabled | **no** |
 | Anthropic API key → inference | yes (contract tests) | **no** |
 | Link your Claude organization | yes: user profile, PAR with client assertion, issuer check, Bearer inference without `x-api-key` | **no**: needs a registered OAuth app and identity provider |
-| Gemini API key → tool loop (thought signatures replayed) | yes | **no** |
+| Gemini API key → tool loop (thought signatures replayed) | yes | **yes** (2026-12-05, the user's key, `gemini-3.5-flash-lite`): chats, a project run with tool calls, an image attachment |
 | Continue with Google → API verification + billing check | yes | **no** |
 | Google sign-in expired → the run pauses for reconnect, no fallback | yes | **no** |
-| Groq: console (pending) → key → the original run resumes → tool loop | yes | **no** |
+| Groq: console (pending) → key → the original run resumes → tool loop | yes | **key → real chats: yes** (2026-12-05, the user's key, `openai/gpt-oss-120b`); the console → pending → resume path: no |
 | Daily free-tier quota → checkpointed pause, no duplicate tool run, no paid fallback, retry later | yes (Gemini) | **no** |
 | Adding OpenAI or Anthropic keys later keeps the account connection, the default and earlier runs | yes | n/a |
 | Upgrade from schema v7: runs, settings, `.env` keys and saved secrets survive | yes | n/a |
 
-Live checks are opt-in: put keys in `.env` and run `npm run test:live`, which makes one tiny call per configured provider. Only a passing live run justifies marking a model live-verified in `config/models.json`.
+Live checks are opt-in: put keys in `.env` and run `npm run test:live`, which makes one tiny call per configured provider. It has not been run yet: it reads keys only from `.env`, and the verified paths above used keys and sign-ins saved in the app. Only a passing live run justifies marking a model live-verified in `config/models.json`. Successful real runs through AJS count: `gemini-3.5-flash-lite`, `openai/gpt-oss-120b` and `gpt-6.2-sol` are marked, each with what was verified.

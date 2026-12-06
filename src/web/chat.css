@@ -136,3 +136,40 @@ button.secondary { color: var(--text); border-color: var(--border); }
 .topbar { position: sticky; top: 0; z-index: 1; background: var(--bg); }
 .transcript article { scroll-margin-top: 70px; }
 @media (max-width: 760px) { .welcome h1 { text-wrap: balance; } }
+.composer-tools .stop { margin-left: auto; padding: 0; width: 35px; height: 35px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 11px; }
+.composer-tools .stop:hover { border-color: var(--bad, #ad3e36); color: var(--bad, #ad3e36); }
+.composer-tools .stop + .send { margin-left: 6px; }
+.composer-tools .stop .icon { width: 17px; height: 17px; }
+.history-item { position: relative; display: flex; align-items: center; }
+.history-item > button:first-child { flex: 1; min-width: 0; }
+.history-item .delete-chat { flex: none; width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; opacity: 0; border-radius: 7px; }
+.history-item:hover .delete-chat, .history-item:focus-within .delete-chat, .history-item .delete-chat:focus-visible { opacity: 1; }
+@media (hover: none) { .history-item .delete-chat { opacity: .7; } }
+.delete-chat .icon { width: 16px; height: 16px; }
+.delete-chat:hover { color: var(--bad, #ad3e36); }
+.topbar-delete { margin-left: auto; width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.topbar-delete + .sandbox-indicator { margin-left: 10px; }
+.rail-foot .admin-link { display: block; padding: 6px 10px; font-size: 13px; color: var(--accent); }
+/* The model button next to Send: a dropdown of the models usable now */
+.composer-tools .model-chip { display: inline-flex; align-items: center; border-radius: 9px; }
+.composer-tools .model-chip select { background: transparent; color: inherit; border: 0; font: inherit; font-weight: inherit; cursor: pointer; max-width: 15rem; padding: 0 2px; }
+.composer-tools .model-chip select:focus-visible { outline: 2px solid var(--accent); border-radius: 6px; }
+.composer-tools .model-chip option { background: var(--card); color: var(--text); }
+.composer-tools { flex-wrap: wrap; }
+.composer-tools .attachment-chip { max-width: min(100%, 18rem); }
+.sent-attachment { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; overflow-wrap: anywhere; }
+.sent-attachment .icon { width: 1rem; height: 1rem; }
+/* One line: the model dropdown is as wide as the chosen model (not its longest option); chips may shrink. */
+.composer-tools .model-chip select { field-sizing: content; width: auto; max-width: 11rem; text-overflow: ellipsis; white-space: nowrap; }
+.composer-tools { flex-wrap: nowrap; }
+.composer-tools > * { min-width: 0; flex-shrink: 1; }
+.composer-tools > .send, .composer-tools > .stop { flex-shrink: 0; }
+.composer-tools .tool-chip span, .composer-tools .review-toggle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 640px) { .composer-tools { flex-wrap: wrap; } }
+/* Only the project chip and the model name give way; the other buttons keep their full labels. */
+.composer-tools { gap: 5px; }
+.composer-tools > * { flex-shrink: 0; }
+.composer-tools > .tool-chip:first-child { flex-shrink: 1; max-width: 12rem; }
+.composer-tools > .model-chip { flex-shrink: 1; }
+.composer-tools .tool-chip, .composer-tools .model-chip { padding: 5px 8px; }
+.composer-tools .review-toggle { padding: 3px 8px; }

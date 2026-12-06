@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PreToolHook } from "./hooks";
 import { normaliseRelPath } from "./paths";
+import { isFileWrite } from "./tools";
 import type { ToolCall } from "./types";
 import { hashFile, walkFiles } from "./workspace";
 
@@ -235,7 +236,7 @@ export function canonicalRelPath(workspaceRoot: string, relPath: string): string
 
 /** Which constraint (if any) a file-tool call would violate. Checks both the literal and the symlink-resolved path. */
 export function violationOf(ledger: Constraint[], workspaceRoot: string, call: ToolCall): { constraint: Constraint; path: string } | undefined {
-  if (call.name !== "write_file" && call.name !== "edit_file") return undefined;
+  if (!isFileWrite(call.name)) return undefined;
   if (typeof call.args.path !== "string") return undefined;
   const literal = normaliseRelPath(call.args.path);
   let hit = constraintFor(ledger, literal);

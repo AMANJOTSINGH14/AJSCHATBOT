@@ -13,7 +13,9 @@ const last = (ctx: MockContext) => ctx.toolCalls[ctx.toolCalls.length - 1];
 export function chatScenario(ctx: MockContext): MockStep {
   const marker = "Current user message:\n";
   const message = (ctx.task.includes(marker) ? ctx.task.slice(ctx.task.lastIndexOf(marker) + marker.length) : ctx.task).trim();
-  const turn = (ctx.task.match(/"user":/g) ?? []).length + 1;
+  // Follow-ups carry the earlier conversation in a separate history block (older records: inside the task).
+  const earlier = /(\d+) earlier messages?/.exec(ctx.history ?? "")?.[1];
+  const turn = (earlier ? Number(earlier) : (ctx.task.match(/"user":/g) ?? []).length) + 1;
   return {
     text: [
       `(Scripted demo chat model, message ${turn} of this chat.) I'm not a real AI model, so I can't actually answer this, but your message reached me:`,
@@ -45,10 +47,26 @@ export function exploreScenario(ctx: MockContext): MockStep {
   if (prev.name === "read_file") {
     const listing = ctx.toolResults.find((r) => r.name === "list_files");
     const files = lines(listing?.output);
-    const firstLine = lines(ctx.lastToolResult?.output).find((l) => l.trim()) ?? "(empty)";
+    const reads = ctx.toolCalls.filter((c) => c.name === "read_file");
+    const resultOf = (id: string) => ctx.toolResults.find((r) => r.callId === id);
+    // An existing NOTES.md is never overwritten: read it, then append with a targeted edit.
+    if (files.includes("NOTES.md") && !reads.some((c) => c.args.path === "NOTES.md")) {
+      return { text: "NOTES.md already exists; reading it so I only add to it.", toolCalls: [{ name: "read_file", args: { path: "NOTES.md" } }] };
+    }
+    const firstRead = reads.find((c) => c.args.path !== "NOTES.md") ?? reads[0];
+    const firstLine = lines(resultOf(firstRead.id)?.output).find((l) => l.trim()) ?? "(empty)";
+    const content = notes(ctx.task, files, firstLine);
+    const notesCall = reads.find((c) => c.args.path === "NOTES.md");
+    const existing = notesCall ? resultOf(notesCall.id) : undefined;
+    if (existing?.ok && existing.output.trim()) {
+      return {
+        text: "Adding what I found to the end of NOTES.md.",
+        toolCalls: [{ name: "edit_file", args: { path: "NOTES.md", old_text: existing.output, new_text: existing.output.replace(/\n*$/, "\n") + "\n" + content } }],
+      };
+    }
     return {
       text: "Writing NOTES.md with what I found.",
-      toolCalls: [{ name: "write_file", args: { path: "NOTES.md", content: notes(ctx.task, files, firstLine) } }],
+      toolCalls: [{ name: "write_file", args: { path: "NOTES.md", content } }],
     };
   }
 

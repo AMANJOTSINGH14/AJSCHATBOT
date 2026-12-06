@@ -1,3 +1,4 @@
+import { supportsAttachments } from "../core/attachments";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -144,12 +145,15 @@ export function previewComparison(
       catalog: catalogWith(connections),
       policy: l.policy,
       maxCostUsd,
-      availability: (m) => connectionForModel(connections, m),
+      availability: (m) => l.state.messages.some(msg => msg.role === "user" && msg.attachment) && !supportsAttachments(m.provider)
+        ? { available: false, reason: "This checkpoint includes a file. Choose a model that supports attachments." }
+        : connectionForModel(connections, m),
       firstRequest: (h) =>
         buildBranchState(l.state, h, {
           task: l.source.task,
           ledger: l.ledger,
           workspaceRoot: scratch,
+          history: readyHistory(l.source)?.block,
         }).state.messages,
     });
     return {
@@ -251,6 +255,7 @@ export function startComparison(
         task: l.source.task,
         ledger: l.ledger,
         workspaceRoot: workspace,
+        history: readyHistory(l.source)?.block,
       });
       const settings: RunSettings = {
         ...l.settings,
@@ -262,6 +267,8 @@ export function startComparison(
         id: runId,
         task: l.source.task,
         source_kind: l.source.source_kind,
+        // Same earlier conversation as the source turn (already prepared; no new summary calls, no shared summary row).
+        chat_history: readyHistory(l.source) ? JSON.stringify({ state: "ready", ...readyHistory(l.source) }) : null,
         source_label: l.source.source_label,
         source_note: `Branch ${label}: continuation of ${l.source.id} from checkpoint step ${l.checkpoint.step}.`,
         model_id: model.id,
@@ -303,6 +310,7 @@ export function startComparison(
         start_manifest: startManifest,
         connection_id: branchConnection ?? null,
       });
+      db.prepare("INSERT INTO attachments(run_id,name,mime_type,bytes) SELECT ?,name,mime_type,bytes FROM attachments WHERE run_id=?").run(runId, l.source.id);
       new SqliteJournal(db, runId).saveState(state);
       const orch: OrchestrationState = {
         strategy: "direct",
@@ -453,4 +461,11 @@ export function comparisonDetail(db: Db, id: string) {
     },
     branches,
   };
+}
+
+/** The earlier-conversation block the source turn ran with (Milestone 10), if any. */
+function readyHistory(source: RunRow): { block: string | null; minimal: string | null } | undefined {
+  if (!source.chat_history) return undefined;
+  const h = JSON.parse(source.chat_history) as { state: string; block?: string | null; minimal?: string | null };
+  return h.state === "ready" ? { block: h.block ?? null, minimal: h.minimal ?? null } : undefined;
 }

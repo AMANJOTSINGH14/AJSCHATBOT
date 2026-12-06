@@ -10,6 +10,7 @@
   "scripts": {
     "demo": "npm run build:web && tsx src/cli/dev.ts",
     "server": "tsx src/server/index.ts",
+    "hosted": "tsx src/hosted/index.ts",
     "worker": "tsx src/worker/index.ts",
     "build:web": "vite build",
     "dev:web": "vite",
@@ -19,13 +20,15 @@
     "check": "npm run typecheck && npm test",
     "test:live": "vitest run tests/live.test.ts --mode live",
     "eval": "tsx src/cli/eval.ts",
-    "e2e": "npm run build:web && tsx src/cli/e2e.ts"
+    "e2e": "npm run build:web && tsx src/cli/e2e.ts",
+    "hosted:local": "npm run build:web && tsx src/hosted/index.ts --local"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.17.0",
     "better-sqlite3": "11.10.0",
     "diff": "8.0.3",
     "express": "4.22.3",
+    "google-auth-library": "10.9.1",
     "openai": "6.49.0",
     "react": "18.3.1",
     "react-dom": "18.3.1"

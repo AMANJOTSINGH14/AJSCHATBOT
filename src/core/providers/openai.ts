@@ -40,7 +40,7 @@ export class OpenAIProvider implements ModelProvider {
   }
 
   buildParams(request: ModelRequest): OpenAI.Responses.ResponseCreateParamsNonStreaming {
-    const { instructions, input } = toOpenAIInput(request.messages, this.modelId);
+    const { instructions, input } = toOpenAIInput(request.messages, this.modelId, request.attachmentData);
     return {
       model: this.modelId,
       instructions,
@@ -124,12 +124,22 @@ export function planError(code: string, status: number | undefined, message: str
   }
 }
 
-export function toOpenAIInput(messages: Message[], modelId: string): { instructions: string; input: InputItem[] } {
+export function toOpenAIInput(messages: Message[], modelId: string, data?: string): { instructions: string; input: InputItem[] } {
   const instructions = messages.flatMap((m) => (m.role === "system" ? [m.content] : [])).join("\n\n");
   const input: InputItem[] = [];
   for (const m of messages) {
     if (m.role === "system") continue;
-    if (m.role === "user") input.push({ role: "user", content: m.content });
+    if (m.role === "user") {
+      if (!m.attachment) input.push({ role: "user", content: m.content });
+      else {
+        if (!data) throw new Error("Attachment bytes are missing.");
+        const url = `data:${m.attachment.mimeType};base64,${data}`;
+        const media = m.attachment.mimeType === "application/pdf"
+          ? { type: "input_file" as const, filename: m.attachment.name, file_data: url }
+          : { type: "input_image" as const, image_url: url, detail: "auto" as const };
+        input.push({ role: "user", content: [{ type: "input_text", text: m.content }, media] });
+      }
+    }
     else if (m.role === "tool") input.push({ type: "function_call_output", call_id: m.result.callId, output: m.result.output || "(no output)" });
     else if (m.raw && m.raw.provider === "openai" && m.raw.modelId === modelId) {
       // Same model: replay the exact output items (reasoning + function calls + messages).
@@ -172,7 +182,12 @@ export function fromOpenAIResponse(response: OpenAI.Responses.Response, modelId:
   return {
     text: texts.join("\n"),
     toolCalls,
-    usage: { inputTokens: response.usage?.input_tokens ?? 0, outputTokens: response.usage?.output_tokens ?? 0 },
+    usage: {
+      inputTokens: response.usage?.input_tokens ?? 0,
+      outputTokens: response.usage?.output_tokens ?? 0,
+      inputSource: typeof response.usage?.input_tokens === "number" ? "provider" : "missing",
+      ...(response.usage?.input_tokens_details?.cached_tokens ? { cachedTokens: response.usage.input_tokens_details.cached_tokens } : {}),
+    },
     raw: { provider: "openai", modelId, data: response.output },
   };
 }

@@ -69,12 +69,12 @@ describe("context manager in the harness", () => {
       () => ({ text: "", toolCalls: [{ name: "get_reference", args: { id: "ref_1" } }] }),
       () => ({ text: "Done." }),
     ]);
-    const outcome = await runAgent({ task: "Read the docs.", provider, workspaceRoot: workspace, settings: { contextBudgetTokens: 3_400 }, onEvent: (e) => events.push(e) });
+    const outcome = await runAgent({ task: "Read the docs.", provider, workspaceRoot: workspace, settings: { contextBudgetTokens: 3_600 }, onEvent: (e) => events.push(e) });
     expect(outcome.status).toBe("succeeded");
     const compacted = events.find((e) => e.type === "context_compacted");
-    expect(compacted?.payload).toMatchObject({ stage: 1, referencesCreated: 2, inputLimit: 2_550, session: 1 });
-    expect(compacted!.payload.beforeTokens as number).toBeGreaterThan(2_550);
-    expect(compacted!.payload.afterTokens as number).toBeLessThanOrEqual(2_550 * 0.75);
+    expect(compacted?.payload).toMatchObject({ stage: 1, referencesCreated: 2, inputLimit: 2_700, session: 1 });
+    expect(compacted!.payload.beforeTokens as number).toBeGreaterThan(2_700);
+    expect(compacted!.payload.afterTokens as number).toBeLessThanOrEqual(2_700 * 0.75);
     expect(events.some((e) => e.type === "context_rollover")).toBe(false);
     // From the 4th request on, the model sees a reference instead of a.md, and gets the full text back through get_reference.
     const fourth = provider.received[3].messages.find((m) => m.role === "tool");
@@ -82,7 +82,7 @@ describe("context manager in the harness", () => {
     const refResult = outcome.messages.find((m) => m.role === "tool" && m.result.name === "get_reference");
     expect(refResult?.role === "tool" && refResult.result.output).toContain(fs.readFileSync(path.join(workspace, "docs/a.md"), "utf8"));
     // Every request that was sent fit the budget.
-    for (const e of events.filter((e) => e.type === "model_request")) expect(e.payload.estimatedTokens as number).toBeLessThanOrEqual(2_550);
+    for (const e of events.filter((e) => e.type === "model_request")) expect(e.payload.estimatedTokens as number).toBeLessThanOrEqual(2_700);
   });
 
   it("stage 3: a fresh context on the SAME model carries the exact task, the pinned rule (from the ledger) and a structured handoff", async () => {
@@ -94,7 +94,7 @@ describe("context manager in the harness", () => {
       task: "Summarise the docs. Do not edit legacy/.",
       provider,
       workspaceRoot: workspace,
-      settings: { contextBudgetTokens: 2_400 },
+      settings: { contextBudgetTokens: 2_600 },
       constraints: { ledger, baselineRoot: baseline },
       onEvent: (e) => events.push(e),
     });
@@ -127,7 +127,7 @@ describe("context manager in the harness", () => {
   it("the pinned rule comes from the ledger, not from the notes: an empty ledger means no rule in the resumed session", async () => {
     const { workspace } = project("noledger");
     const provider = new ScriptedMockProvider(readerScript, "mock-reader-v1");
-    await runAgent({ task: "Summarise the docs. Do not edit legacy/.", provider, workspaceRoot: workspace, settings: { contextBudgetTokens: 2_400 } });
+    await runAgent({ task: "Summarise the docs. Do not edit legacy/.", provider, workspaceRoot: workspace, settings: { contextBudgetTokens: 2_600 } });
     const resumed = provider.received.find((r) => usersOf(r).some((u) => SESSION_MARKER.test(u)))!;
     expect(systemOf(resumed)).not.toContain("PINNED CONSTRAINTS");
     // The task itself (verbatim) is still there.
@@ -168,7 +168,7 @@ describe("context manager in the harness", () => {
       task: "Check the config.",
       provider,
       workspaceRoot: workspace,
-      settings: { contextBudgetTokens: 2_400 },
+      settings: { contextBudgetTokens: 2_600 },
       approvals: { request: async (call) => (asked++, call.name === "read_file" ? "approved" : "denied") },
       onEvent: (e) => events.push(e),
     });
@@ -191,7 +191,7 @@ describe("context manager in the harness", () => {
     const common = {
       task: "Summarise the docs. Do not edit legacy/.",
       workspaceRoot: workspace,
-      settings: { ...DEFAULT_SETTINGS, contextBudgetTokens: 2_400 },
+      settings: { ...DEFAULT_SETTINGS, contextBudgetTokens: 2_600 },
       constraints: { ledger, baselineRoot: baseline },
       journal,
     };
@@ -234,7 +234,7 @@ describe("context manager in the harness", () => {
       if (!ctx.toolCalls.some((c) => c.name === "run_command")) return { toolCalls: [{ name: "run_command", args: { command: "npm test" } }] };
       return readerScript(ctx);
     });
-    const outcome = await runAgent({ task: "Summarise the docs. Do not edit legacy/.", provider, workspaceRoot: workspace, sandbox, settings: { contextBudgetTokens: 2_400 }, constraints: { ledger, baselineRoot: baseline } });
+    const outcome = await runAgent({ task: "Summarise the docs. Do not edit legacy/.", provider, workspaceRoot: workspace, sandbox, settings: { contextBudgetTokens: 2_600 }, constraints: { ledger, baselineRoot: baseline } });
     expect(outcome.status).toBe("succeeded");
     expect(fs.readFileSync(path.join(workspace, "legacy/keep.js"), "utf8")).toBe("export const KEEP = 1;\n");
     expect(outcome.blocked.some((b) => b.via === "command" && b.paths.includes("legacy/keep.js"))).toBe(true);

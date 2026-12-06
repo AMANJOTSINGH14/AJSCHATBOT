@@ -23,6 +23,7 @@ export interface GeminiProviderOptions {
 }
 
 interface Part {
+  inlineData?: { mimeType: string; data: string };
   text?: string;
   thought?: boolean;
   thoughtSignature?: string;
@@ -46,7 +47,7 @@ export class GeminiProvider implements ModelProvider {
   }
 
   buildBody(request: ModelRequest): Record<string, unknown> {
-    const { systemInstruction, contents } = toGeminiContents(request.messages, this.modelId);
+    const { systemInstruction, contents } = toGeminiContents(request.messages, this.modelId, request.attachmentData);
     return {
       ...(systemInstruction ? { systemInstruction } : {}),
       contents,
@@ -71,7 +72,7 @@ export class GeminiProvider implements ModelProvider {
   }
 
   async countTokens(request: ModelRequest, options?: CallOptions): Promise<number> {
-    const { contents } = toGeminiContents(request.messages, this.modelId);
+    const { contents } = toGeminiContents(request.messages, this.modelId, request.attachmentData);
     const res = (await this.post(`models/${encodeURIComponent(this.modelId)}:countTokens`, { contents }, options)) as { totalTokens?: number };
     return res.totalTokens ?? 0;
   }
@@ -108,7 +109,7 @@ export class GeminiProvider implements ModelProvider {
   }
 }
 
-export function toGeminiContents(messages: Message[], modelId: string): { systemInstruction?: { parts: Part[] }; contents: Content[] } {
+export function toGeminiContents(messages: Message[], modelId: string, data?: string): { systemInstruction?: { parts: Part[] }; contents: Content[] } {
   const system = messages.flatMap((m) => (m.role === "system" ? [m.content] : [])).join("\n\n");
   const contents: Content[] = [];
   const push = (role: Content["role"], parts: Part[]) => {
@@ -119,7 +120,14 @@ export function toGeminiContents(messages: Message[], modelId: string): { system
   const callNames = new Map<string, string>();
   for (const m of messages) {
     if (m.role === "system") continue;
-    if (m.role === "user") push("user", [{ text: m.content }]);
+    if (m.role === "user") {
+      const parts: Part[] = [{ text: m.content }];
+      if (m.attachment) {
+        if (!data) throw new Error("Attachment bytes are missing.");
+        parts.push({ inlineData: { mimeType: m.attachment.mimeType, data } });
+      }
+      push("user", parts);
+    }
     else if (m.role === "assistant") {
       for (const c of m.toolCalls) callNames.set(c.id, c.name);
       if (m.raw && m.raw.provider === "gemini" && m.raw.modelId === modelId) {
@@ -155,7 +163,7 @@ const isGeminiId = (id: string) => !id.startsWith("gemcall_");
 interface GeminiResponse {
   candidates?: Array<{ content?: Content; finishReason?: string }>;
   promptFeedback?: { blockReason?: string };
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; cachedContentTokenCount?: number };
   responseId?: string;
 }
 
@@ -175,7 +183,12 @@ export function fromGeminiResponse(raw: unknown, modelId: string): ModelResponse
   return {
     text,
     toolCalls,
-    usage: { inputTokens: u.promptTokenCount ?? 0, outputTokens: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) },
+    usage: {
+      inputTokens: u.promptTokenCount ?? 0,
+      outputTokens: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0),
+      inputSource: typeof u.promptTokenCount === "number" ? "provider" : "missing",
+      ...(u.cachedContentTokenCount ? { cachedTokens: u.cachedContentTokenCount } : {}),
+    },
     raw: { provider: "gemini", modelId, data: { role: "model", parts } },
   };
 }

@@ -90,9 +90,49 @@ The browser only reads and writes SQLite through the server. All agent work happ
 | `approvals` | Pending and decided human approvals; they survive restarts |
 | `checkpoints` | Immutable snapshots at tool boundaries: a manifest of path → hash (contents in `<run>/objects/`) plus the state |
 | `comparisons` | Comparison plans, including whether paid spending was confirmed |
+| `connections`, `app_settings` | Provider connections (secrets live encrypted in `.data/secrets`, never here) and billing settings (M9) |
+| `chat_turns`, `chat_queue` | Which run follows which in a chat, and messages sent while a reply was still running |
+| `chat_summaries` | ONE rolling summary per chat (keyed by its first turn): text, last fully covered turn, version (M10) |
+| `context_snapshots`, `chat_imports` | Portable chat context (M12): snapshots cached per chat state (latest turn, pending or not, handoff budget, summary version) with coverage, tokens and compaction usage; context imported into a chat (one per chat root; a condensed copy per receiving model when it is too large) |
+| `change_reviews` | Optional LLM reviews of a turn's file changes, one per (turn, exact diff hash): trigger, source (judge or Team reviewer), verdict, outcome after the facts, explanation, evidence, usage (M11). `runs.review_before_save` / `runs.save_state` and `chat_queue.review_before_save` hold the per-message toggle and a save decision that is waiting |
 | `benchmark_results`, `eval_batches` | Benchmark rows: kind, what is measured (harness or model), fixture and grader versions, detail |
 
-The schema is versioned (`user_version`, currently 7). Older databases are migrated in place and keep their runs.
+The schema is versioned (`user_version`, currently 16). Older databases are migrated in place and keep their runs. The attachments table stores the file bytes in the account workspace database with one owning run or queued message. Journals and checkpoints carry only file metadata. The worker supplies the original bytes to the selected provider for the attached turn.
+
+## Chat context across turns
+
+A follow-up turn stores only the new message as its task. When the worker picks it up, `prepareRunHistory()` (src/worker/chatHistory.ts) builds the earlier conversation for the model that will answer (`prepareChatHistory()` in src/core/chatContext.ts):
+
+1. Load the chat's saved summary (`chat_summaries`) and only the turns after its last covered turn.
+2. If summary + those turns fit the receiving model's budget (window − output reserve, or the run's smaller context budget, after the system prompt, pinned rules, the new message and tool specs), send them as they are: no summary call, also right after a model switch.
+3. Otherwise keep the newest complete turns verbatim and merge the oldest ones into the summary with the run's own model and connection (same disclosure gate and spend limit), in ordered requests that fit; save after every fully covered turn (optimistic version check). A single huge turn is summarized in parts and only then marked covered.
+4. The result goes to the agent as a separate `[Chat history]` message before the new message, and is stored on the run so a resume (or a comparison branch) reuses it without new calls.
+
+Every step is recorded on the timeline (token counts, coverage, calls, cost — never message contents).
+
+## Reviewing file changes, and write safeguards
+
+- **Writes:** `write_file` only creates files. On a file that had content when the turn started it returns a recoverable error ("read it, use `edit_file`"); a file the agent created itself in this turn, or an empty one, may be rewritten. `edit_file` (one exact, unique match) follows the run's write policy as before, so ordinary edits never ask. A deliberate whole-file replacement is `replace_file` with a reason, and always goes through the approval flow. Read `existingContentError()` in `src/core/executor.ts`.
+- **The judge** (`src/core/changeReview.ts`, read `runJudge()`): ONE fresh request without tools holding the user's instruction for the turn, the actual diff (shortened only to fit the model, and then labelled), the agent's final reply and the recorded check results. Answer: Pass / Fail / Uncertain + explanation + evidence pointing at files. `effectiveVerdict()` applies the facts: a failed check makes it Fail; a shortened diff can't Pass. It uses the run's own model, pinned connection, disclosure gate and spend limit (worst case checked before sending); scripted models use the rule-based `MockJudge`.
+- **When it runs:** only when asked. (a) "Review before saving" (per message, Empty-folder projects, also carried by a queued message): the worker reviews before publishing (`reviewBeforeSave()` in `src/worker/changeReview.ts`); anything but Pass → nothing is written and `runs.save_state` = held; the user picks "Save to folder" (same conflict-checked copy) or "Keep unsaved"; queued messages wait for that decision. (b) "Review changes" after a reply: `POST /api/runs/:id/review` stores a request; the worker tick makes the call; read-only. A review belongs to one exact diff (`UNIQUE(run_id, diff_hash)`), so double clicks, reloads and the pre-save review all reuse it; the Team reviewer's verdict is reused when it reviewed that same diff (`reviewedDiffHash`), a diff changed by the repair round is judged again.
+- **Publishing** never changes: a file the user edited in the save folder after the turn started is kept (conflict, named), also after a Pass or a delayed save; AJS's version stays in Proposed changes and the patch. Review calls count in the turn's calls, tokens and cost.
+
+## Portable chat context
+
+- **One format** (`src/core/contextSnapshot.ts`, read `renderSnapshot()`): a Markdown brief — title, a one-paragraph note (background, not instructions; user decisions vs AJS suggestions; later corrections replace only what they change), the chat's saved summary (if any), the turns after it verbatim, a pending request labelled as such, and a footer `<!-- ajs-context v1 | chat | through | pending | tokens -->`. Credentials (stored values and known key shapes) are replaced with `[redacted]`.
+- **Least work** (`src/server/contextService.ts`, read `requestSnapshot()`): reuse the stored snapshot of the same chat state (0 calls) → otherwise saved summary + only newer turns, used as is when it fits the handoff budget (≤ 30% of the model's input limit, ≤ 6,000 tokens; 0 calls) → otherwise a queued job: the worker runs the existing compactor (`prepareChatHistory` with a `historyLimit`) with the chat's own model, connection and spend limit, which also advances the chat's rolling summary. The server never calls a model. A snapshot taken while a reply is running is refreshed by the worker once that reply finishes (also context imported from it).
+- **Using it** (`src/worker/chatHistory.ts`): imported context (`chat_imports`, per chat root) is loaded ONCE per request as a `[Chat history] Imported context` block before the chat's own history; it counts against the receiving model's budget, and when it exceeds 40% of that model's input limit it is condensed once with that model and the condensed copy is reused. The source chat's transcript is never sent. The destination chat's own rules, permissions and project apply.
+- **UI**: Export context / Import context / New chat with import in the chat's top bar; Import context on the new-chat screen; the attached context shows as a chip with its coverage and token estimate. A context waiting for a new chat is kept in the browser (survives a reload); once the chat starts it lives in the database.
+
+## Hosted mode: accounts, admin and private workspaces
+
+`src/hosted/service.ts` wraps the same app for several people on one installation.
+
+- **Accounts** (`src/hosted/accounts.ts`): email + password (scrypt hashes), hashed session tokens in `__Host-` cookies over HTTPS, sign-in throttling, optional Google web sign-in. The admin is `RUNBACK_ADMIN_EMAIL` or the first account.
+- **Private workspaces:** every person gets their own SQLite database and run folders under `hosted/workspaces/<id>/`. Nobody can open another person's chats; every API request is checked against the signed-in account.
+- **Shared connections, hidden keys:** people use the admin's connections (`ConnectionStore.useOperatorStore`). The keys never leave the server, and people see connections read-only (no sign-out, no keys, no billing settings).
+- **Limits** (`src/hosted/usage.ts`): per person a daily USD limit, requests per minute and allowed models. Each model call reserves its worst-case cost before it is sent and settles to the real usage afterwards. A failed call releases the reservation, and free models are never charged. The admin page shows every person's requests per model, today and for the last 7 days.
+- **Projects on the person's computer:** a hosted person's *Empty folder* project is written into a folder they pick in the browser (File System Access API, `src/web/localFolders.ts`). The server keeps only a working copy. After each reply the browser writes the new and changed files, keeping files the person edited themselves (hash check). Before a follow-up it sends the folder back, so the agent sees their edits. Browsers without the directory picker get a `.zip` download instead.
 
 ## Safety model
 
@@ -134,7 +174,11 @@ The project has two different kinds of "resume".
 
 ```
 src/core/       harness, tools, policy, orchestrator, router, context manager, constraints, handoffs, checkpoints, providers
-src/server/     HTTP API, run + comparison services
+src/server/     HTTP API, run, comparison, review and context services
+src/hosted/     accounts, sessions, admin page, per-person workspaces, usage metering
+src/connections/ provider connections (API keys, ChatGPT / Google / Claude sign-in), encrypted secrets
+src/store/      SQLite schema, queue, reviews, snapshots, attachments
+src/sandbox/    Docker sandbox for commands and tests
 src/worker/     background worker
 src/eval/       optional benchmark (runner, hidden-grader runner, task versions)
 src/mcp/        optional read-only MCP client + docs server
@@ -143,6 +187,6 @@ src/cli/        demo launcher, eval CLI, end-to-end check
 config/         models.json (prices, limits), routing.json, mcp.json
 fixtures/       sample projects (read-only sources)
 evals/          benchmark tasks + hidden graders
-docs/           this file, the demo walkthrough, the milestone plan, MCP reference docs
+docs/           this file, the demo walkthrough, provider and hosted guides, screenshots, MCP reference docs
 tests/          vitest suites (real Docker where it matters)
 ```

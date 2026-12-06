@@ -159,3 +159,50 @@ label.small { font-size: 12px; font-weight: 400; margin-left: auto; }
 .reply-model small { color: var(--muted); }
 .turn-model { font-size: 11px; color: var(--muted); margin-left: 6px; font-family: var(--mono, monospace); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.save-dir { display: grid; gap: 4px; margin: 10px 0 6px; text-align: left; }
+.save-dir input { width: 100%; box-sizing: border-box; }
+.save-dir input:placeholder-shown { border-color: var(--warn); }
+.hint { font-size: 13px; color: var(--warn); margin: 6px 0; text-align: left; }
+.busy-note { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 6px 0 0; }
+.busy-note button { padding: 3px 12px; font-size: 12px; }
+.queued-message .user-message { opacity: 0.75; border-style: dashed; }
+.queued-state { display: flex; gap: 10px; align-items: center; justify-content: flex-end; font-size: 12px; color: var(--muted); margin-top: 4px; flex-wrap: wrap; }
+.context-window { display: grid; gap: 2px; }
+.context-window .pill { margin-left: 6px; }
+.context-window small { line-height: 1.4; overflow-wrap: anywhere; }
+/* Change reviews (Milestone 11) */
+.review-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; cursor: pointer; white-space: nowrap; user-select: none; }
+.review-toggle input { margin: 0; }
+.review-toggle.on { color: var(--accent); border-color: var(--accent); }
+.pill.verdict-pass { color: var(--ok); border-color: var(--ok); }
+.pill.verdict-fail { color: var(--bad); border-color: var(--bad); }
+.pill.verdict-uncertain { color: var(--warn); border-color: var(--warn); }
+.review-box { border: 1px solid var(--border); border-left-width: 3px; border-radius: 8px; padding: 10px 12px; margin: 8px 0 12px; background: var(--card); }
+.review-box.verdict-pass { border-left-color: var(--ok); }
+.review-box.verdict-fail { border-left-color: var(--bad); }
+.review-box.verdict-uncertain { border-left-color: var(--warn); }
+.review-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.review-head .pill { margin-left: 0; }
+.review-head button { padding: 3px 12px; font-size: 12px; }
+.review-box p { margin: 6px 0; }
+.review-evidence, .review-notes { margin: 4px 0 6px; padding-left: 18px; font-size: 13px; }
+.review-notes { color: var(--warn); }
+.review-evidence code { margin-right: 4px; }
+.save-decision p { margin: 6px 0; overflow-wrap: anywhere; }
+/* Sign out / Remove key */
+.row-actions .disconnect { padding: 3px 12px; font-size: 12px; color: var(--bad); border-color: var(--bad); }
+/* Portable chat context (Milestone 12) */
+.context-actions { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.context-actions button { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; font-size: 12px; white-space: nowrap; }
+.context-actions .icon { width: 15px; height: 15px; }
+@media (max-width: 760px) { .context-actions { flex-wrap: nowrap; gap: 4px; } .context-actions span { display: none; } .context-actions button { padding: 4px 6px; } }
+.context-chip { display: flex; align-items: flex-start; gap: 8px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; padding: 6px 10px; margin: 8px 0; font-size: 13px; background: var(--card); overflow-wrap: anywhere; }
+.context-chip > .icon { flex: none; margin-top: 2px; width: 15px; height: 15px; }
+.context-chip > span { flex: 1; }
+.context-chip small { display: block; }
+.context-chip .icon-button { flex: none; padding: 2px; }
+.import-preview .import-text { max-height: 260px; overflow: auto; white-space: pre-wrap; font-size: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.banner.ok { color: var(--ok); border-color: var(--ok); }
+.banner.info { color: var(--muted); border-color: var(--border); }
+.context-chip { text-align: left; }
+.local-dir { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0; }

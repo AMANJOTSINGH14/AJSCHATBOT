@@ -24,6 +24,12 @@ export interface ToolContext {
   getReference?: (id: string) => { output: string; name: string; target: string } | undefined;
   /** Read-only MCP tools for this run (Milestone 7), when enabled. */
   mcp?: { call(name: string, args: Record<string, unknown>): Promise<{ ok: boolean; output: string }> };
+  /**
+   * The files as they were when this turn started. write_file may not overwrite a file that had
+   * content there; a file the agent created itself in this turn may be rewritten. Without it, any
+   * existing non-empty file is protected.
+   */
+  baselineRoot?: string;
 }
 
 export interface ToolOutcome {
@@ -195,7 +201,30 @@ async function runReadOrCommand(
   }
 }
 
-/** write_file / edit_file, made idempotent across crashes with pre/post hashes. */
+/**
+ * write_file on an existing file is refused (recoverable: the agent re-reads it and uses edit_file),
+ * because a whole-file write silently drops whatever the agent didn't reproduce. Allowed: new files,
+ * empty files, and files the agent itself created earlier in this turn.
+ */
+function existingContentError(file: string, rel: string, ctx: ToolContext): string | undefined {
+  if (!fs.existsSync(file) || !fs.statSync(file).isFile() || fs.statSync(file).size === 0) return undefined;
+  if (ctx.baselineRoot) {
+    let original: string;
+    try {
+      original = resolveInsideWorkspace(ctx.baselineRoot, rel);
+    } catch {
+      return undefined;
+    }
+    if (!fs.existsSync(original)) return undefined; // created by the agent in this turn
+  }
+  return (
+    `${rel} already exists, so write_file did not change it (write_file only creates new files). ` +
+    `Read it with read_file, then change only what the task needs with edit_file (exact, unique old_text). ` +
+    `Only if the whole file really must be replaced, use replace_file with a reason: the user is asked to approve it.`
+  );
+}
+
+/** write_file / edit_file / replace_file, made idempotent across crashes with pre/post hashes. */
 function applyMutation(call: ToolCall, args: Record<string, string>, ctx: ToolContext): ToolOutcome {
   const file = resolveInsideWorkspace(ctx.workspaceRoot, args.path);
   const record = ctx.journal.getTool(call.id);
@@ -217,6 +246,12 @@ function applyMutation(call: ToolCall, args: Record<string, string>, ctx: ToolCo
   let next: string;
   if (call.name === "write_file") {
     if (fs.existsSync(file) && fs.statSync(file).isDirectory()) throw new ToolInputError(`${args.path} is a directory.`);
+    const refused = existingContentError(file, args.path, ctx);
+    if (refused) throw new ToolInputError(refused);
+    next = args.content;
+  } else if (call.name === "replace_file") {
+    // Only reached after the user approved this whole-file replacement (policy: always "ask").
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new ToolInputError(`File not found: ${args.path}. Use write_file to create a new file.`);
     next = args.content;
   } else {
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new ToolInputError(`File not found: ${args.path}`);
@@ -231,7 +266,7 @@ function applyMutation(call: ToolCall, args: Record<string, string>, ctx: ToolCo
   ctx.journal.startTool(call.id, { path: args.path, preHash: current, postHash: sha256(Buffer.from(next, "utf8")) });
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, next, "utf8");
-  const verb = call.name === "write_file" ? `Wrote ${Buffer.byteLength(next)} bytes to` : "Patched";
+  const verb = call.name === "write_file" ? `Wrote ${Buffer.byteLength(next)} bytes to` : call.name === "replace_file" ? `Replaced the whole file (${Buffer.byteLength(next)} bytes):` : "Patched";
   const result = ok(call, `${verb} ${args.path}`);
   ctx.journal.finishTool(call.id, result);
   return { result };
