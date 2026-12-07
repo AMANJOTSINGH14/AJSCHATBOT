@@ -5,9 +5,9 @@
 It is not tied to one AI company. Use **ChatGPT (sign in with your plan)**, **OpenAI, Anthropic Claude, Google Gemini or Groq API keys**, or the free built-in demo models. You can switch models in the middle of a chat, and you can **replay any step with two different models side by side** to see which one really does the job better.
 
 > **Live demo:** [dinner-produce-sandlot.ngrok-free.dev](https://dinner-produce-sandlot.ngrok-free.dev/)
->
+>Next Update Available by 12/12/2026
 > Create an account with any email and password to try it. On your first visit, ngrok shows a short notice page; select **Visit Site** to continue.
->
+
 > The demo is served from a personal machine and may occasionally be offline. If it is unavailable, please email [singhamanjot014@gmail.com](mailto:singhamanjot014@gmail.com) and I will bring it back online.
 
 <p align="center"><img src="docs/screenshots/17-comparison-result.png" alt="Gemini 3.5 Flash-Lite and GPT-6.2 Sol continuing the same feature task from the same checkpoint; both pass every check with different steps, tokens, time and cost" width="92%"></p>
