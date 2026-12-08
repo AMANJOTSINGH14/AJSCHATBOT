@@ -1,0 +1,26 @@
+{
+  "_note": "Milestone 16: memory across chats. Defaults for Settings → Memory (the user's own choices are stored in the database and win). Token caps are local estimates (~3.5 characters per token).",
+  "enabled": true,
+  "autoSave": true,
+  "search": true,
+  "extractor": {
+    "_note": "The cheap model that suggests ADD / UPDATE / DELETE / NOOP after a turn. The first one this chat may use (data-sharing policy, connection, billing, circuit breaker) is used; none usable means automatic saving is skipped for that turn. Scripted demo models use a local rule-based extractor ($0).",
+    "models": ["openai/gpt-oss-20b", "gemini-3.5-flash-lite", "claude-haiku-5-5", "gpt-5.4-mini"],
+    "maxInputChars": 2000,
+    "maxEntriesShown": 80,
+    "timeoutMs": 30000
+  },
+  "caps": {
+    "_note": "alwaysTokens: Response style + About you (every request). snapshotTokens: the categories frozen at chat start (project memory included). lateTokens: categories a later message needs, sent with that message only.",
+    "alwaysTokens": 150,
+    "snapshotTokens": 500,
+    "lateTokens": 200,
+    "entryChars": 200
+  },
+  "searchLimits": {
+    "_note": "Past-chat search: SQLite FTS5 (porter stemming), stopwords removed, OR query ranked by bm25.",
+    "maxResults": 5,
+    "perChat": 2,
+    "snippetTokens": 24
+  }
+}

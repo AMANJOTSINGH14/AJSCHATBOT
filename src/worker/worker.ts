@@ -34,6 +34,7 @@ import { HealthGuard } from "../core/providers/healthGuard";
 import { loadRoutingConfig } from "../core/router";
 import { recordCallFailure, recordCallSuccess } from "../store/routing";
 import { attemptFailover, maybeAutoEscalate, resolveTieBreak, tieBreakUsageOf } from "../server/routeService";
+import { learnFromTurn, prepareTurnMemory, type PreparedMemory } from "../server/memoryService";
 import {
   claimNextRun,
   failRun,
@@ -79,6 +80,10 @@ export interface WorkerOptions {
   log?: (msg: string) => void;
   /** Test hook: per-call timeout (ms) instead of config/routing.json failover.callTimeoutMs. */
   callTimeoutMs?: number;
+  /** Milestone 16: set (with the reason) to turn memory off for this worker's runs (hosted: the operator's choice). */
+  memoryDisabled?: string;
+  /** Milestone 16: which models the memory extractor may use (hosted people: only the models the admin gave them). */
+  memoryModelFilter?: (modelId: string) => boolean;
 }
 
 export interface WorkerHandle {
@@ -156,8 +161,8 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     });
   };
 
-  /** A provider for another model (the tie-breaker), with its OWN disclosure gate under the run's data-sharing policy. */
-  const providerForModel = (run: RunRow, model: ModelInfo, connectionId: string | undefined, emit: (type: string, payload: Record<string, unknown>) => void): ModelProvider => {
+  /** A provider for another model (the tie-breaker, the memory extractor), with its OWN disclosure gate under the run's data-sharing policy. */
+  const providerForModel = (run: RunRow, model: ModelInfo, connectionId: string | undefined, emit: (type: string, payload: Record<string, unknown>) => void, purpose = "route_tiebreak"): ModelProvider => {
     const connections = new ConnectionStore(db, opts.dataDir ?? path.dirname(path.dirname(run.run_dir)));
     const policy: DataPolicy = run.data_policy ? JSON.parse(run.data_policy) : { allowedProviders: [] };
     const gate = new DisclosureGate({
@@ -165,7 +170,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       modelId: model.id,
       policy,
       secrets: [...credentialValues(), ...connections.secrets.allValues()],
-      onTransmit: (t) => emit("provider_transmission", { ...t, purpose: "route_tiebreak" }),
+      onTransmit: (t) => emit("provider_transmission", { ...t, purpose }),
       onBlocked: (reason, t) => emit("provider_transmission_blocked", { reason, provider: t.provider, url: t.url }),
     });
     const record = connectionId ? connections.get(connectionId) : undefined;
@@ -380,6 +385,14 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         }
       }
 
+      // Milestone 16: saved memory for this turn (frozen part + this message's part) and the past-chat search.
+      let memory: PreparedMemory | undefined;
+      try {
+        memory = prepareTurnMemory(db, pathsFor(run), run.id, { disabled: opts.memoryDisabled });
+      } catch (err) {
+        emit("memory_unavailable", { error: (err as Error).message, effect: "This turn runs without saved memory." });
+      }
+
       // The orchestrator picks direct or team and drives every role with this ONE provider.
       const outcome = await runTask({
         task: run.task,
@@ -411,6 +424,8 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         onCheckpoint: (state) => saveCheckpoint(db, run, state, emit),
         alwaysVerify: Boolean(run.comparison_id),
         mcp,
+        memory: memory?.blocks,
+        pastChats: memory?.pastChats,
       }).finally(() => mcp?.close());
 
       if (outcome.status === "interrupted") {
@@ -466,6 +481,18 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       }
       finishRun(db, run.id, outcome);
       log(`run ${run.id} finished: ${outcome.status}`);
+      if (outcome.status !== "paused") {
+        // Milestone 16: after the reply is visible: what to remember from the user's message (one cheap call at most).
+        try {
+          await learnFromTurn(db, pathsFor(run), run.id, {
+            providerFor: (m, c) => providerForModel(run, m, c, emit, "memory_extract"),
+            signal: controller.signal,
+            allowModel: opts.memoryModelFilter,
+          });
+        } catch (err) {
+          log(`memory update for ${run.id} failed: ${(err as Error).message}`);
+        }
+      }
       if (outcome.status === "paused") tryFailover(run);
       else {
         // Opt-in: failed checks → one automatic retry on a stronger model (within the user's limit).

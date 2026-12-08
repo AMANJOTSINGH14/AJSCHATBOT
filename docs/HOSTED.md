@@ -50,6 +50,7 @@ RUNBACK_FREE_MODELS=openai/gpt-oss-20b           # never counted against spendin
 | `RUNBACK_CALLS_PER_MINUTE` | Default requests per minute per person (messages sent and model calls). Default 20. The admin can change it per person. |
 | `RUNBACK_PARALLEL_CALLS` | Simultaneous model calls per person. Default 2. |
 | `RUNBACK_GOOGLE_CLIENT_ID` | Optional. A Google OAuth "Web application" client ID. Adds "Continue with Google" (verified personal @gmail.com accounts). Add your origin to its Authorized JavaScript origins. |
+| `RUNBACK_MEMORY` | Optional. `off` turns memory across chats off for people (the admin keeps it). Each person's memory is private, in their own database; its small-model calls use only that person's allowed models and count against their allowance. |
 | `HANDOFF_LAB_DATA_DIR` | Parent directory. Hosted data is always under its own `hosted/` subdirectory. Defaults to the project's `.data/`. |
 | `PORT` | Port of the hosted launcher, default 5319. The normal app uses 5317. |
 

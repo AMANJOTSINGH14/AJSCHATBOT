@@ -133,6 +133,9 @@ export interface TaskOptions {
   attachment?: import("./attachments").Attachment;
   /** Earlier messages of this chat, prepared for this model (Milestone 10); given to every role. */
   history?: { block: string | null; minimal?: string | null };
+  /** Milestone 16: saved memory about the user (every role) and the past-chat search (the main agent only). */
+  memory?: { system?: string | null; message?: string | null };
+  pastChats?: { search(query: string): string };
 }
 
 export interface TaskOutcome {
@@ -402,6 +405,8 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
       chatOnly: opts.chatOnly,
       attachment: opts.attachment,
       history: opts.history,
+      memory: opts.memory,
+      pastChats: role === "main" ? opts.pastChats : undefined,
       onEvent: (e) => emit(e.type, tag ? { ...e.payload, role } : e.payload),
     });
     const rec: RoleRecord = {

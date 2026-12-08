@@ -1,4 +1,5 @@
 import type { RunOutcome } from "../core/harness";
+import { indexTurn } from "./memory";
 import type { MutationIntent, RunJournal, RunState, ToolRecord } from "../core/journal";
 import type { ToolCall, ToolResult } from "../core/types";
 import { appendEvent, TERMINAL_STATUSES, type Db, type RunRow } from "./db";
@@ -144,6 +145,8 @@ export function finishRun(
   // Milestone 15: cached input tokens of the turn, and the routing outcome log.
   const cached = cachedTokensOf(db, runId);
   db.prepare(`UPDATE runs SET cached_tokens=? WHERE id=?`).run(cached, runId);
+  // Milestone 16: a finished turn becomes searchable from later chats (never incognito chats or comparison branches).
+  if (!paused) indexTurn(db, runId);
   if (!paused) {
     const row = db.prepare(`SELECT orchestration FROM runs WHERE id=?`).get(runId) as { orchestration: string | null } | undefined;
     let verdict: string | null = null;

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { unindexRuns } from "../store/memory";
 import { loadAttachment, requireAttachmentSupport, saveAttachment, validateAttachment } from "../store/attachments";
 import type { Attachment } from "../core/attachments";
 import path from "node:path";
@@ -28,6 +29,8 @@ export interface ChatTurn {
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
+  /** Milestone 16: JSON TurnMemory (memory used, searches, what was saved). */
+  memory: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -39,7 +42,7 @@ export function chatHistory(db: Db, id: string): ChatTurn[] {
   const root = link?.root_id ?? id;
   return db.prepare(`
     SELECT r.id, COALESCE(t.message, r.task) AS message, r.final_text, r.status, r.model_id, a.name AS attachment_name, a.mime_type AS attachment_type,
-           r.route, r.cost_usd, r.input_tokens, r.output_tokens, r.cached_tokens, r.created_at, r.started_at, r.finished_at
+           r.route, r.cost_usd, r.input_tokens, r.output_tokens, r.cached_tokens, r.memory, r.created_at, r.started_at, r.finished_at
     FROM runs r LEFT JOIN chat_turns t ON t.run_id = r.id LEFT JOIN attachments a ON a.run_id = r.id
     WHERE r.id = ? OR t.root_id = ? ORDER BY r.rowid
   `).all(root, root) as ChatTurn[];
@@ -330,6 +333,9 @@ export function deleteChat(db: Db, paths: AppPaths, anyTurnId: string): { delete
     db.prepare(`DELETE FROM chat_imports WHERE root_id IN ${inList}`).run(...ids);
     db.prepare(`DELETE FROM context_snapshots WHERE root_id IN ${inList}`).run(...ids);
     db.prepare(`DELETE FROM chat_summaries WHERE root_id = ? OR covered_turn_id IN ${inList}`).run(root, ...ids);
+    // Milestone 16: no longer searchable; its memory state goes too (saved memory entries stay: they are the user's).
+    unindexRuns(db, ids);
+    db.prepare(`DELETE FROM chat_memory WHERE root_id IN ${inList}`).run(...ids);
     db.prepare(`DELETE FROM chat_turns WHERE root_id = ? OR run_id IN ${inList} OR previous_id IN ${inList}`).run(root, ...ids, ...ids);
     for (const table of ["events", "run_state", "agent_state", "tool_calls", "approvals", "checkpoints", "change_reviews"]) {
       db.prepare(`DELETE FROM ${table} WHERE run_id IN ${inList}`).run(...ids);

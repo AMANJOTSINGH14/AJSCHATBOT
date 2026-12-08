@@ -65,7 +65,7 @@ export function Composer({ value, onChange, send, disabled, children, followUp =
 
 import { restricted } from "./hostedAccount";
 
-export type SettingsTab = "Project & model" | "Models & routing" | "Permissions" | "Connections & billing";
+export type SettingsTab = "Project & model" | "Models & routing" | "Memory" | "Permissions" | "Connections & billing";
 export function SettingsDialog({ tab, onTab, close, children }: { tab: SettingsTab; onTab: (t: SettingsTab) => void; close: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -75,7 +75,7 @@ export function SettingsDialog({ tab, onTab, close, children }: { tab: SettingsT
   }, []);
   return <dialog className="settings-dialog" aria-labelledby="settings-title" ref={ref} onCancel={close} onClick={e => { if (e.target === ref.current) close(); }}>
     <div className="dialog-inner"><div className="dialog-head"><h2 id="settings-title">Settings</h2><button className="icon-button" aria-label="Close settings" onClick={close}><Icon name="close" /></button></div>
-    <nav className="tabs" aria-label="Settings sections">{(["Project & model", "Models & routing", "Permissions", "Connections & billing"] as const).filter(t => !restricted || (t !== "Connections & billing" && t !== "Models & routing")).map(t => <button key={t} aria-pressed={tab === t} onClick={() => onTab(t)}>{t}</button>)}</nav>
+    <nav className="tabs" aria-label="Settings sections">{(["Project & model", "Models & routing", "Memory", "Permissions", "Connections & billing"] as const).filter(t => !restricted || (t !== "Connections & billing" && t !== "Models & routing")).map(t => <button key={t} aria-pressed={tab === t} onClick={() => onTab(t)}>{t}</button>)}</nav>
     <div className="settings-content" key={tab}>{children}</div></div>
   </dialog>;
 }

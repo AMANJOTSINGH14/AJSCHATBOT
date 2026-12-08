@@ -205,3 +205,26 @@ button.secondary { color: var(--text); border-color: var(--border); }
 .routing-log { width: 100%; border-collapse: collapse; font-size: 12px; }
 .routing-log th, .routing-log td { border-bottom: 1px solid var(--border); padding: 4px 6px; text-align: left; }
 @media (max-width: 640px) { .turn-badge-body { left: auto; right: -40px; } }
+
+/* Milestone 16: memory across chats */
+.memory-note { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin: 6px 0 2px; font-size: 12px; color: var(--muted); }
+.memory-note .link { margin-left: 6px; font-size: 12px; }
+.memory-note .undone { text-decoration: line-through; opacity: .7; }
+.memory-note .memory-search summary { cursor: pointer; }
+.memory-note .memory-search ul { margin: 4px 0 0 16px; padding: 0; }
+.memory-note .memory-search li { margin-bottom: 4px; }
+.memory-settings .toggle-hint { display: block; margin: -2px 0 6px 24px; }
+.memory-settings h4 { margin: 14px 0 4px; font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.memory-settings ul { list-style: none; margin: 0; padding: 0; }
+.memory-entry { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 4px; background: var(--card); }
+.memory-entry .memory-text { flex: 1 1 240px; }
+.memory-entry .memory-meta { font-size: 11px; color: var(--muted); }
+.memory-entry form { display: flex; gap: 6px; flex: 1; }
+.memory-entry form input { flex: 1; }
+.memory-add { display: flex; gap: 6px; margin: 10px 0; flex-wrap: wrap; align-items: center; }
+.memory-add input[type="text"] { flex: 1 1 240px; width: auto; margin: 0; }
+.memory-add select { width: auto; max-width: 220px; margin: 0; }
+.memory-entry form input[type="text"] { margin: 0; padding: 3px 6px; }
+.composer-tools .review-toggle { margin: 0; padding: 5px 10px; }
+.memory-history { margin-top: 14px; }
+.memory-history summary { cursor: pointer; color: var(--muted); }

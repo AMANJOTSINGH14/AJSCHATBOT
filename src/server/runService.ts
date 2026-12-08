@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { ensureChatMemory } from "../store/memory";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { attachmentTokens, supportsAttachments, type AttachmentInfo } from "../core/attachments";
@@ -51,6 +52,8 @@ export interface EnqueueInput {
   /** Milestone 12: context to load as background into this NEW chat (a stored snapshot, or the contents of an exported file). */
   importedContext?: ImportInput;
   attachment?: unknown;
+  /** Milestone 16: a NEW chat that is never remembered, never searched and uses no saved memory. */
+  incognito?: boolean;
 }
 
 export function sanitizePolicy(input: Partial<DataPolicy> | undefined, config: RoutingConfig): DataPolicy {
@@ -301,6 +304,8 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
         : {}),
     });
     if (file) saveAttachment(db, "run_id", runId, file);
+    // Milestone 16: a new chat's memory state (incognito is decided here, once, for the whole chat).
+    if (!continuation) ensureChatMemory(db, runId, { incognito: input.incognito === true, project: source.kind === "chat" ? null : `${source.kind}:${source.label}` });
     // Milestone 15: routing outcome log (decision now; status, verdict and cost when the turn ends).
     recordRouteDecision(db, runId, continuation?.rootId ?? runId, decision);
   }).immediate();

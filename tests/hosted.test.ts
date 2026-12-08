@@ -121,6 +121,31 @@ describe("hosted accounts", () => {
     original.close();
   });
 
+  it("memory across chats is private to each person, and the admin can turn it off for people", async () => {
+    const dir = fixture();
+    const { request, login, stop } = await serve(dir);
+    const alice = await login("a", "alice@gmail.com");
+    const bob = await login("b", "bob@gmail.com");
+    expect((await request("/api/memory/entries", alice, "POST", { text: "Prefers short answers", category: "style" })).status).toBe(201);
+    const started = await request("/api/runs", alice, "POST", { source: { kind: "chat" }, modelId: "mock-chat-v1", task: "Remember that I'm vegetarian." });
+    const { runId } = await started.json() as { runId: string };
+    await expect.poll(async () => ((await (await request("/api/runs/" + runId, alice)).json()) as any).run.status).toBe("succeeded");
+    const mine = (await (await request("/api/memory", alice)).json()) as { entries: Array<{ text: string }> };
+    expect(mine.entries.map((e) => e.text).sort()).toEqual(["I'm vegetarian", "Prefers short answers"]);
+    const theirs = (await (await request("/api/memory", bob)).json()) as { available: boolean; entries: unknown[] };
+    expect(theirs).toMatchObject({ available: true, entries: [] });
+    // Bob can't touch Alice's entries either (his own database has no such id).
+    expect((await request("/api/memory/entries/1", bob, "DELETE")).status).toBe(404);
+    await stop();
+
+    const off = await serve(dir, { memory: false });
+    const carol = await off.login("c", "carol@gmail.com");
+    const view = (await (await off.request("/api/memory", carol)).json()) as { available: boolean; disabledReason: string };
+    expect(view).toMatchObject({ available: false, disabledReason: expect.stringMatching(/turned off/) });
+    expect((await off.request("/api/memory/entries", carol, "POST", { text: "x y z", category: "other" })).status).toBe(403);
+    expect(((await (await off.request("/api/config", carol)).json()) as any).memory.available).toBe(false);
+  });
+
   it("checks the intended audience, issuer, expiration and signature with Google's verifier", async () => {
     const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const certificates = vi.spyOn(OAuth2Client.prototype, "getFederatedSignonCertsAsync").mockResolvedValue({

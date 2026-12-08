@@ -19,6 +19,10 @@ import { comparisonDetail, previewComparison, startComparison } from "./compareS
 import { enqueueRun, listFixtures, planRoute, resumeRunWithConnection, retryRun, switchRunModel } from "./runService";
 import { effectiveRoutingConfig, escalateRun, escalationOffer } from "./routeService";
 import { getRoutingPrefs, listHealth, routeLog, setRoutingPrefs } from "../store/routing";
+import { ALWAYS_CATEGORIES, CATEGORY_LABELS, MEMORY_CATEGORIES, isCategory, loadMemoryConfig, looksSecret, looksSensitive } from "../core/memory";
+import { allEntries, bumpMemoryVersion, deleteEntry, editEntry, effectiveMemoryPrefs, getMemoryPrefs, insertEntry, logChange, resetMemory, setMemoryPrefs } from "../store/memory";
+import { undoMemoryChange } from "./memoryService";
+import { knownSecrets } from "./contextService";
 import { billingFor } from "../connections/billing";
 import { catalogWith, connectionForModel } from "../connections/catalog";
 import { OAuthFlows } from "../connections/oauth";
@@ -32,6 +36,8 @@ export interface AppOptions {
   /** Transport for OAuth / verification calls (tests inject fakes). */
   authFetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
+  /** Milestone 16: set (with the reason) when the operator turned memory off (hosted). */
+  memoryDisabled?: string;
 }
 
 export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: string, options: AppOptions = {}): express.Express {
@@ -178,6 +184,7 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
       attachmentsEnabled: true,
       billingSettings: connections.billingSettings(),
       routing: { defaultModel: routing.defaultModel, defaultAllowedProviders: routing.defaultAllowedProviders, tiered: routing.tiered, preference: effectiveRoutingConfig(db).preference },
+      memory: { available: !options.memoryDisabled, ...effectiveMemoryPrefs(db, loadMemoryConfig()) },
       defaults: DEFAULT_SETTINGS,
       approvedCommands: APPROVED_COMMANDS.map((c) => c.join(" ")),
       mcp: loadMcpConfig().map((s) => ({ name: s.name, description: s.description, allowedTools: s.allowedTools })),
@@ -207,8 +214,8 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
 
   app.post("/api/runs", (req, res) => {
     try {
-      const { task, source, modelId, settings, dataPolicy, rules, reviewBeforeSave, importedContext } = req.body ?? {};
-      const started = enqueueRun(db, paths, { task, source: source ?? { kind: "empty" }, modelId: String(modelId || "auto"), settings, dataPolicy, rules, reviewBeforeSave: reviewBeforeSave === true, attachment: req.body?.attachment, importedContext: importedContext ?? undefined });
+      const { task, source, modelId, settings, dataPolicy, rules, reviewBeforeSave, importedContext, incognito } = req.body ?? {};
+      const started = enqueueRun(db, paths, { task, source: source ?? { kind: "empty" }, modelId: String(modelId || "auto"), settings, dataPolicy, rules, reviewBeforeSave: reviewBeforeSave === true, attachment: req.body?.attachment, importedContext: importedContext ?? undefined, incognito: incognito === true });
       res.status(201).json({ runId: started.runId, route: started.route });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -233,6 +240,91 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
+  });
+
+  // ---- Milestone 16: memory across chats (Settings → Memory, Undo under a reply) ----
+  const memoryCfg = () => loadMemoryConfig();
+  const memoryOff = (res: express.Response) => {
+    if (!options.memoryDisabled) return false;
+    res.status(403).json({ error: options.memoryDisabled });
+    return true;
+  };
+  app.get("/api/memory", (_req, res) => {
+    const cfg = memoryCfg();
+    const entries = allEntries(db);
+    const projects = [...new Set([...entries.map((e) => e.scope).filter((s) => s.startsWith("project:")), ...(db.prepare(`SELECT DISTINCT 'project:' || source_kind || ':' || source_label AS s FROM runs WHERE source_kind != 'chat' AND comparison_id IS NULL`).all() as { s: string }[]).map((r) => r.s)])];
+    res.json({
+      available: !options.memoryDisabled,
+      disabledReason: options.memoryDisabled ?? null,
+      prefs: effectiveMemoryPrefs(db, cfg),
+      stored: getMemoryPrefs(db),
+      categories: MEMORY_CATEGORIES.map((id) => ({ id, label: CATEGORY_LABELS[id], always: ALWAYS_CATEGORIES.includes(id) })),
+      caps: cfg.caps,
+      extractorModels: cfg.extractor.models,
+      entries,
+      projects,
+    });
+  });
+  app.post("/api/settings/memory", (req, res) => {
+    if (memoryOff(res)) return;
+    try {
+      res.json({ prefs: setMemoryPrefs(db, req.body ?? {}), effective: effectiveMemoryPrefs(db, memoryCfg()) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+  app.post("/api/memory/entries", (req, res) => {
+    if (memoryOff(res)) return;
+    try {
+      const text = String(req.body?.text ?? "").trim().replace(/\s+/g, " ");
+      const scope = typeof req.body?.scope === "string" && req.body.scope.startsWith("project:") ? req.body.scope : "user";
+      const category = scope === "user" ? req.body?.category : "project";
+      if (!text) throw new Error("Write what AJS should remember.");
+      if (text.length > memoryCfg().caps.entryChars) throw new Error(`Keep it under ${memoryCfg().caps.entryChars} characters.`);
+      if (!isCategory(category) || (scope === "user" && category === "project")) throw new Error("Choose one of the memory categories.");
+      if (looksSecret(text, knownSecrets(db, paths))) throw new Error("That looks like a password, key or other secret. AJS never stores those in memory.");
+      const id = db.transaction(() => {
+        const id = insertEntry(db, { scope, category, text, origin: "manual", sensitive: looksSensitive(text) });
+        logChange(db, { op: "ADD", origin: "manual", entryId: id, category, text });
+        bumpMemoryVersion(db);
+        return id;
+      }).immediate();
+      res.status(201).json({ id });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+  app.post("/api/memory/entries/:id", (req, res) => {
+    if (memoryOff(res)) return;
+    try {
+      if (req.body?.text !== undefined && looksSecret(String(req.body.text), knownSecrets(db, paths))) throw new Error("That looks like a password, key or other secret. AJS never stores those in memory.");
+      res.json({ entry: editEntry(db, Number(req.params.id), req.body ?? {}, memoryCfg().caps.entryChars) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+  app.delete("/api/memory/entries/:id", (req, res) => {
+    if (memoryOff(res)) return;
+    const gone = db.transaction(() => {
+      const e = deleteEntry(db, Number(req.params.id), { origin: "manual" });
+      if (e) bumpMemoryVersion(db);
+      return e;
+    }).immediate();
+    if (!gone) return res.status(404).json({ error: "Memory entry not found." });
+    res.json({ ok: true });
+  });
+  app.post("/api/memory/changes/:id/undo", (req, res) => {
+    if (memoryOff(res)) return;
+    try {
+      res.json(db.transaction(() => undoMemoryChange(db, Number(req.params.id))).immediate());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+  app.post("/api/memory/reset", (req, res) => {
+    if (memoryOff(res)) return;
+    if (req.body?.confirm !== true) return res.status(400).json({ error: "Confirm to delete every memory entry (your chats are kept)." });
+    res.json(db.transaction(() => resetMemory(db)).immediate());
   });
 
   // ---- Milestone 15: Auto routing settings, outcome log, "Retry with a stronger model" ----

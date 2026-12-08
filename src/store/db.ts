@@ -7,7 +7,7 @@ import type { RunEvent } from "../core/harness";
 
 export type Db = Database.Database;
 
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "step_limit", "time_limit", "budget_exceeded", "checks_failed"];
 
@@ -78,6 +78,8 @@ export interface RunRow {
   save_state: string | null;
   /** Milestone 15: input tokens served from the provider's prompt cache (sum over the turn's calls). */
   cached_tokens: number;
+  /** Milestone 16: JSON TurnMemory (memory used, past-chat searches, what was saved). Null = memory not involved. */
+  memory: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -291,6 +293,63 @@ function migrate(db: Db): void {
       last_success_at TEXT
     )`);
     db.pragma("user_version = 17");
+  }).immediate();
+  // Milestone 16: memory across chats (entries + change log for undo), per-chat memory state, past-chat search index.
+  if (version < 18) db.transaction(() => {
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "memory")) db.exec(`ALTER TABLE runs ADD COLUMN memory TEXT`);
+    db.exec(`CREATE TABLE IF NOT EXISTS memory_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL,
+      category TEXT NOT NULL,
+      text TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      replaced_by INTEGER,
+      origin TEXT NOT NULL,
+      sensitive INTEGER NOT NULL DEFAULT 0,
+      source_run TEXT,
+      source_chat TEXT,
+      note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS memory_entries_scope ON memory_entries(scope, status)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS memory_changes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT,
+      op TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      entry_id INTEGER,
+      previous_id INTEGER,
+      before TEXT,
+      category TEXT,
+      text TEXT,
+      undone INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS memory_changes_run ON memory_changes(run_id)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS chat_memory (
+      root_id TEXT PRIMARY KEY,
+      incognito INTEGER NOT NULL DEFAULT 0,
+      project TEXT,
+      categories TEXT,
+      system_text TEXT,
+      version INTEGER,
+      created_at TEXT NOT NULL
+    )`);
+    db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS chat_index USING fts5(run_id UNINDEXED, root_id UNINDEXED, project UNINDEXED, created_at UNINDEXED, content, tokenize='porter unicode61')`);
+    // Existing chats become searchable at once (finished turns only; comparison branches are replays, not chats).
+    const rows = db.prepare(`
+      SELECT r.id, COALESCE(t.root_id, r.id) AS root_id, r.source_kind, r.source_label, COALESCE(t.message, r.task) AS message, r.final_text, r.created_at
+      FROM runs r LEFT JOIN chat_turns t ON t.run_id = r.id
+      WHERE r.comparison_id IS NULL AND r.status IN ('succeeded','failed','cancelled','step_limit','time_limit','budget_exceeded','checks_failed')
+    `).all() as { id: string; root_id: string; source_kind: string; source_label: string; message: string; final_text: string | null; created_at: string }[];
+    const insert = db.prepare(`INSERT INTO chat_index(run_id, root_id, project, created_at, content) VALUES (?, ?, ?, ?, ?)`);
+    for (const r of rows) {
+      const project = r.source_kind === "chat" ? "" : `${r.source_kind}:${r.source_label}`;
+      insert.run(r.id, r.root_id, project, r.created_at, `${r.message}\n\n${(r.final_text ?? "").slice(0, 6000)}`);
+    }
+    db.pragma("user_version = 18");
   }).immediate();
 }
 

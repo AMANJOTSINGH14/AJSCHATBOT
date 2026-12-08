@@ -165,7 +165,16 @@ In the last screenshot, a brand-new chat correctly answers "PostgreSQL… `payme
 
 <p><img src="docs/screenshots/08-search-chats.png" alt="Search chats" width="60%"></p>
 
-### 11. Benchmarks
+### 11. Memory across chats
+
+- **Remembers you:** one short, editable line per fact, sorted into categories (About you, Response style, Coding, Work & goals, Learning, Interests, Food & lifestyle, Tools & setup), plus **project memory** for a project's decisions. Say "remember that…" / "forget…", or let AJS learn from your messages.
+- **Cheap and cache-friendly:** Response style and About you go with every chat; other categories only when a chat is about them. A chat keeps the memory it started with, so the provider's prompt cache keeps working. Learning costs at most one short small-model call, and only when your message says something about you.
+- **Past chats:** ask "what did we decide about…?" and AJS searches your earlier chats locally (SQLite full-text search), with links to them.
+- **In your control:** "Saved: … Undo" under the reply; edit, delete, history, pause and reset in **Settings → Memory**; **Incognito** chats; secrets are never saved, sensitive topics only when you ask. Hosted: each person's memory is private.
+
+<p><img src="docs/screenshots/80-memory-reply.png" alt="A reply showing Used memory, two saved items and Undo links" width="49%"> <img src="docs/screenshots/81-memory-settings.png" alt="Settings, Memory tab with switches and entries by category" width="49%"></p>
+
+### 12. Benchmarks
 
 `npm run eval` runs repeatable tasks: a calculator bug, duplicate payment alerts, inventory restock, and repository exploration. **Hidden graders** run on a scratch copy the agent can't see. The **Benchmarks** screen separates measured model behaviour from deterministic harness checks: how well each handoff keeps the exact path, failed check and original instruction, and whether protected paths stayed blocked after a context reset.
 
@@ -320,6 +329,11 @@ OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organi
 | `npm run dev:web` / `npm run build:web` | Vite dev UI / production UI build |
 
 ## Changelog
+
+### 2026-12-08
+- **Memory across chats:** preferences and project decisions, editable in Settings → Memory, with Undo under each reply and Incognito chats.
+- **Past-chat search:** local full-text search finds earlier chats, and replaced notes answer "where did I use to live?"-style questions.
+- **Low cost:** memory is fixed per chat (prompt caching keeps working); learning uses one small-model call, only when a message is about you.
 
 ### 2026-12-07
 - **Smart Auto routing:** each message is scored light / standard / heavy and sent to the cheapest capable model; Economy, Balanced or Best quality preference.

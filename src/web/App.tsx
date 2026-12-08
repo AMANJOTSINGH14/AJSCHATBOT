@@ -9,6 +9,7 @@ import { BenchmarksView } from "./Benchmarks";
 import { ConnectionPausedCard, SettingsView } from "./Connections";
 import { contextWindowView, SOURCE_LABEL } from "./contextWindow";
 import { CompareDialog, CompareView } from "./Compare";
+import { IncognitoToggle, MemoryNote, MemorySettings, memoryPending, parseTurnMemory } from "./Memory";
 
 // AJS UI (Milestone 3). All state lives on the server; closing this tab
 // does not affect running jobs. The selected run is kept in the URL hash.
@@ -96,6 +97,8 @@ interface Config {
   mcp: Array<{ name: string; description: string; allowedTools: string[] }>;
   sandbox: SandboxStatus;
   worker: WorkerInfo;
+  /** Milestone 16: memory across chats (Settings → Memory). */
+  memory?: { available: boolean; enabled: boolean; autoSave: boolean; search: boolean };
 }
 interface Candidate {
   modelId: string;
@@ -206,6 +209,8 @@ interface ChatTurn extends TurnRouting {
   final_text: string | null;
   status: string;
   model_id?: string;
+  /** Milestone 16: what memory did for this turn (JSON). */
+  memory?: string | null;
 }
 interface ChatSummary {
   id: string;
@@ -375,13 +380,18 @@ export function App() {
     if (!selected || selected.startsWith("compare/") || selected === "benchmarks" || selected === "settings") return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
+    let memorySince = 0;
     const tick = async () => {
       try {
         const d = await api<RunDetail>(`/api/runs/${selected}`);
         if (stop) return;
         setDetail(d);
+        // Memory is checked right after a reply finishes (one short call): show what it saved soon (for at most a minute).
+        const memoryWait = d.turns.some((t) => memoryPending(parseTurnMemory(t.memory)));
+        if (memoryWait && !memorySince) memorySince = Date.now();
+        const waitMemory = memoryWait && Date.now() - memorySince < 60_000;
         // Poll fast while a reply runs or a queued message is about to go out.
-        timer = setTimeout(tick, ACTIVE.has(d.run.status) || d.queue?.some((q) => q.status === "waiting") || d.reviews?.some((r) => r.status === "queued" || r.status === "running") ? 700 : 4000);
+        timer = setTimeout(tick, ACTIVE.has(d.run.status) || d.queue?.some((q) => q.status === "waiting") || d.reviews?.some((r) => r.status === "queued" || r.status === "running") ? 700 : waitMemory ? 1000 : 4000);
       } catch (e) {
         if (!stop) setError((e as Error).message);
       }
@@ -567,6 +577,8 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   const [mcp, setMcp] = useState(saved.mcp ?? false);
   // "Review before saving": per message, never remembered (off by default).
   const [reviewFirst, setReviewFirst] = useState(false);
+  // Incognito: per new chat, never remembered.
+  const [incognito, setIncognito] = useState(false);
   const [sending, setSending] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [previewKey, setPreviewKey] = useState("");
@@ -650,10 +662,11 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
         }
       }
       const importedContext = pendingImport ? (pendingImport.snapshotId !== undefined ? { snapshotId: pendingImport.snapshotId } : { markdown: pendingImport.markdown }) : undefined;
-      const { runId } = await api<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ ...payload, attachment: await encodeAttachment(file), reviewBeforeSave: sourceKind === "empty" && reviewFirst, importedContext }) });
+      const { runId } = await api<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ ...payload, attachment: await encodeAttachment(file), reviewBeforeSave: sourceKind === "empty" && reviewFirst, importedContext, ...(incognito ? { incognito: true } : {}) }) });
       setFile(null);
       setTask("");
       setReviewFirst(false);
+      setIncognito(false);
       if (pendingImport) onImportUsed();
       setSaveDir(""); // that folder now belongs to this chat; the next new project needs its own
       // The chat remembers the folder on this person's computer (each reply's files are written there).
@@ -732,6 +745,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
           </select>
         </label>
         {sourceKind === "empty" && <ReviewToggle on={reviewFirst} onChange={setReviewFirst} />}
+        {config.memory?.available && config.memory.enabled && <IncognitoToggle on={incognito} onChange={setIncognito} />}
         {config.attachmentsEnabled && <AttachmentPicker file={file} provider={chosenModel?.provider} anyModel={isAuto} sending={sending} onChange={setFile} onError={setError} />}
         {!pendingImport && <button type="button" className="tool-chip" title="Load an exported context file as background for this new chat" onClick={onChooseImport}><Icon name="upload" /><span>Import context</span></button>}
       </Composer>
@@ -755,6 +769,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
     {tab && <SettingsDialog tab={tab} onTab={onTab} close={close}>
       {tab === "Connections & billing" && <SettingsView />}
       {tab === "Models & routing" && <RoutingSettings models={config.models as CardModel[]} />}
+      {tab === "Memory" && <MemorySettings />}
       {tab === "Project & model" && <div onChangeCapture={() => { settingsChanged.current = true; }}><h3>New chat defaults</h3>
       {!restricted && <fieldset className="source-options">
         <legend>What should this chat work on?</legend>
@@ -1002,6 +1017,7 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
       <div className="user-message">{t.message}{t.attachment_name && <small className="sent-attachment"><Icon name="paperclip" />{t.attachment_name}{latest.id === run.id && <button type="button" className="link" disabled={sending} onClick={() => { setFile({ fromTurn: t.id, name: t.attachment_name!, type: t.attachment_type! }); setError(""); }}>Attach again</button>}</small>}</div>
       <div className="assistant-tag"><Mark /><b>AJS</b>{t.model_id && <span className="turn-model">{t.model_id}</span>}{t.id === run.id && <span className={`status ${run.status}`}>{run.status.replace(/_/g, " ")}</span>}<TurnBadge turn={t} modelId={t.model_id} /></div>
       <div className="answer">{t.final_text ? <ChatAnswer text={t.final_text} /> : (t.status === "running" ? "Working on your request…" : t.status === "queued" ? "Waiting for the worker…" : t.status === "paused" ? "This run needs your attention." : t.status === "awaiting_approval" ? "A tool is waiting for your approval." : "This turn ended without a final reply.")}</div>
+      <MemoryNote memory={parseTurnMemory(t.memory)} onChanged={() => void reload()} />
       {t.id !== run.id && <button className="link" onClick={() => onNavigate(t.id)}>View run details</button>}
     </article>)}
     {latest.id === run.id && queue.map((q, i) => <article key={`q${q.id}`} className="queued-message">
@@ -1704,6 +1720,21 @@ function EventLine({ event, onCompare }: { event: EventRow; onCompare?: (checkpo
   const routed = routingEventLine(event.type, p);
   if (routed) return <>{routed}</>;
   switch (event.type) {
+    case "memory_used":
+      return <span><b>Memory:</b> {(p.categories as string[] | undefined)?.join(", ") || "none needed"}{p.refreshed ? " · refreshed after your memory changed" : ""} — {String(p.note)}</span>;
+    case "past_chats_searched":
+      return <span><b>Searched past chats</b> “{String(p.query)}”: {String(p.results)} result(s){p.trigger === "tool" ? " (asked by the model)" : ""}</span>;
+    case "memory_saved":
+    case "memory_unchanged": {
+      const changes = (p.changes ?? []) as Array<{ op: string; text: string }>;
+      return <span><b>Memory {p.origin === "auto" ? `(${String(p.modelId)})` : "(you asked)"}:</b> {changes.length ? changes.map((c) => `${c.op} “${c.text}”`).join("; ") : "nothing new to remember"}{p.usage?.costUsd ? ` · $${Number(p.usage.costUsd).toFixed(5)}` : ""} — {String(p.note)}</span>;
+    }
+    case "memory_extract_request":
+      return <span><b>Memory check</b> with {String(p.modelId)} — {String(p.note)}</span>;
+    case "memory_extract_skipped":
+      return <span className="muted">Memory check skipped: {String(p.reason)}</span>;
+    case "memory_unavailable":
+      return <span className="warn">Memory unavailable: {String(p.error)}. {String(p.effect)}</span>;
     case "waiting_for_connection":
       return <span className="warn">Waiting for you to connect {p.provider}: {p.reason}. The task, provider and model are kept.</span>;
     case "chat_history_prepared": {

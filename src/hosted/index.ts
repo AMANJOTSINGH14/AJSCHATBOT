@@ -28,6 +28,8 @@ const service = hostedService({
   adminEmail: env.RUNBACK_ADMIN_EMAIL || undefined,
   models,
   freeModels: list(env.RUNBACK_FREE_MODELS),
+  // Milestone 16: RUNBACK_MEMORY=off turns memory across chats off for everyone but the admin.
+  memory: env.RUNBACK_MEMORY !== "off",
   limits: {
     userDailyUsd: Number(env.RUNBACK_USER_DAILY_USD ?? 3),
     serviceUsd: Number(env.RUNBACK_SERVICE_USD ?? 25),

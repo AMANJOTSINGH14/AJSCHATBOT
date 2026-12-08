@@ -41,6 +41,8 @@ export interface HostedOptions {
   /** Models the operator states are free on their keys (e.g. a free-plan Groq key): never charged against the spending allowances. */
   freeModels?: string[];
   verify?: (credential: string) => Promise<Identity | undefined>;
+  /** Milestone 16: memory across chats for people (each person's memory is private, in their own database). Default on. */
+  memory?: boolean;
 }
 
 /**
@@ -67,11 +69,11 @@ const chatSandbox: Sandbox = {
 };
 
 // Only publish the chat API in hosted mode. New local/admin routes stay private by default.
-const reads = /^\/api\/(config|status|chats|connections|evals|evals\/[^/]+|runs|runs\/[^/]+(?:\/checkpoints|\/patch|\/turn-files|\/project\.zip)?|context-snapshots\/\d+(?:\/download)?|approvals\/pending)$/;
-const writes = /^\/api\/(runs|route\/preview|runs\/[^/]+\/(messages|retry|switch-model|cancel|review|save-changes|keep-unsaved)|context\/preview|chats\/[^/]+\/(context-snapshot|context)|approvals\/\d+)$/;
+const reads = /^\/api\/(config|status|chats|connections|evals|evals\/[^/]+|runs|runs\/[^/]+(?:\/checkpoints|\/patch|\/turn-files|\/project\.zip)?|context-snapshots\/\d+(?:\/download)?|approvals\/pending|memory)$/;
+const writes = /^\/api\/(runs|route\/preview|runs\/[^/]+\/(messages|retry|switch-model|cancel|review|save-changes|keep-unsaved)|context\/preview|chats\/[^/]+\/(context-snapshot|context)|approvals\/\d+|settings\/memory|memory\/(entries|entries\/\d+|changes\/\d+\/undo|reset))$/;
 /** Changing connections or billing: the admin only (people see the same tab, read-only). */
 const operatorOnly = /^\/(api\/connections\/|api\/settings\/billing|oauth\/)/;
-const deletes = /^\/api\/(chats\/[^/]+(?:\/context)?|queue\/\d+)$/;
+const deletes = /^\/api\/(chats\/[^/]+(?:\/context)?|queue\/\d+|memory\/entries\/\d+)$/;
 
 /** At most this many failed sign-ins per email (and per address) in 15 minutes. */
 const MAX_FAILED_SIGNINS = 10;
@@ -183,9 +185,12 @@ export function hostedService(opts: HostedOptions) {
     // This person's chats stay in their own database; provider connections come from the admin's store.
     ConnectionStore.useOperatorStore(db, { db: operatorDb, dataDir: operatorDir });
     const sandbox = opts.sandbox ?? chatSandbox;
-    const api = createApp(db, paths, sandbox);
+    const memoryDisabled = opts.memory === false ? "Memory is turned off on this service by the admin." : undefined;
+    const api = createApp(db, paths, sandbox, undefined, { memoryDisabled });
     const worker = startWorker({ db, sandbox, dataDir: paths.dataDir, concurrency: opts.limits.parallel,
-      wrapProvider: (model, provider) => meter(id, model, provider) });
+      wrapProvider: (model, provider) => meter(id, model, provider),
+      // The memory extractor may only use models the admin gave this person (its cost counts against their allowance).
+      memoryDisabled, memoryModelFilter: (modelId) => personLimits(id).models.has(modelId) });
     return { api, worker, db, touched: Date.now() };
   }
   const spaces = new Map<string, ReturnType<typeof openWorkspace>>();

@@ -54,6 +54,21 @@ function usableFor(input: RouteInput, exclude: string) {
     Boolean(m) && m!.id !== exclude && !m!.scripted && checkCandidate(m!, input).eligible && !input.health?.(m!.id)?.open;
 }
 
+/**
+ * Milestone 16: the first model in `ids` this run may use for a small side call (the memory extractor), under
+ * the run's data-sharing policy, connections, billing settings and the circuit breaker, like the tie-breaker.
+ * `allow` narrows it further (hosted people: only the models the admin gave them).
+ */
+export function pickSmallModel(db: Db, paths: AppPaths, run: RunRow, ids: string[], estimatedInputTokens: number, allow: (id: string) => boolean = () => true): { model: ModelInfo; connectionId?: string; pricing: { inputPerMTok: number; outputPerMTok: number } } | undefined {
+  const input = runRouteInput(db, paths, run, effectiveRoutingConfig(db, run), estimatedInputTokens);
+  const connections = new ConnectionStore(db, paths.dataDir);
+  const ok = usableFor(input, "");
+  const model = ids.map((id) => findModelWith(connections, id)).find((m): m is ModelInfo => ok(m) && allow(m.id));
+  if (!model) return undefined;
+  const mc = connectionForModel(connections, model);
+  return { model, connectionId: mc.connection?.id, pricing: mc.connection?.method === "chatgpt_plan" ? { inputPerMTok: 0, outputPerMTok: 0 } : model.pricing };
+}
+
 /** Context size of a paused/finished run: from its journal, else the task. */
 function runSize(db: Db, run: RunRow): number {
   const state = new SqliteJournal(db, run.id).loadState();
