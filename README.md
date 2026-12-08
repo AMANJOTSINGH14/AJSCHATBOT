@@ -172,7 +172,7 @@ In the last screenshot, a brand-new chat correctly answers "PostgreSQL… `payme
 - **Past chats:** ask "what did we decide about…?" and AJS searches your earlier chats locally (SQLite full-text search), with links to them.
 - **In your control:** "Saved: … Undo" under the reply; edit, delete, history, pause and reset in **Settings → Memory**; **Incognito** chats; secrets are never saved, sensitive topics only when you ask. Hosted: each person's memory is private.
 
-<p><img src="docs/screenshots/80-memory-reply.png" alt="A reply showing Used memory, two saved items and Undo links" width="49%"> <img src="docs/screenshots/81-memory-settings.png" alt="Settings, Memory tab with switches and entries by category" width="49%"></p>
+<p><img src="docs/screenshots/80-memory-reply.png" alt="A reply showing Used memory, two saved items and Undo links" width="49%"> <img src="docs/screenshots/81-memory-settings.png" alt="Settings → Memory: saved notes by category (every-chat categories marked), Edit/Delete, History of replaced notes, Reset" width="49%"></p>
 
 ### 12. Benchmarks
 
