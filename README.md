@@ -66,8 +66,9 @@ The model picker next to **Send** lists every model you can use right now, from 
 
 - **Free API usage only** blocks paid and unknown tiers, with a separate opt-in for subscription usage.
 - **Permissions** decide which providers may receive your code, whether file edits need approval, and whether the sandbox may use the network.
+- **Models & routing** sets how Auto picks a model (Economy, Balanced or Best quality), plus tie-breaker, failover and retry options.
 
-<p><img src="docs/screenshots/07-settings-permissions.png" alt="Permissions: data sharing per provider, approvals, sandbox network" width="60%"></p>
+<p><img src="docs/screenshots/22-settings-models-routing.png" alt="Settings: Models and routing with the Auto preference, tie-breaker and failover options" width="60%"></p>
 
 ### 3. Just chat, with a visible context window
 
