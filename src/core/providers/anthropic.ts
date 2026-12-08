@@ -16,6 +16,36 @@ export interface AnthropicProviderOptions {
   /** output_config.effort, if configured for this model. */
   effort?: string;
   baseURL?: string;
+  /** Claude prompt caching (Milestone 15): mark cache breakpoints. Default on. */
+  promptCache?: boolean;
+}
+
+const EPHEMERAL = { type: "ephemeral" as const };
+
+/**
+ * Claude only caches when the request says where the reusable prefix ends. The cache prefix is
+ * tools → system → messages, so three breakpoints (of the four allowed) cover it:
+ *   1. the last tool definition (tool list, same every call),
+ *   2. the system prompt (instructions + pinned rules, same every call),
+ *   3. the last block of the final user message (everything so far; the next call reuses it).
+ * Prompts shorter than the model's minimum cacheable length are simply not cached (no error).
+ */
+export function markCacheBreakpoints(params: Anthropic.MessageCreateParamsNonStreaming): void {
+  if (params.tools?.length) {
+    const last = params.tools.length - 1;
+    params.tools[last] = { ...params.tools[last], cache_control: EPHEMERAL } as Anthropic.Tool;
+  }
+  if (typeof params.system === "string" && params.system) {
+    params.system = [{ type: "text", text: params.system, cache_control: EPHEMERAL }];
+  }
+  const lastMsg = params.messages[params.messages.length - 1];
+  if (lastMsg?.role === "user" && Array.isArray(lastMsg.content) && lastMsg.content.length) {
+    const i = lastMsg.content.length - 1;
+    const block = lastMsg.content[i];
+    if (["text", "tool_result", "image", "document"].includes(block.type)) {
+      lastMsg.content[i] = { ...block, cache_control: EPHEMERAL } as Anthropic.ContentBlockParam;
+    }
+  }
 }
 
 export class AnthropicProvider implements ModelProvider {
@@ -54,6 +84,7 @@ export class AnthropicProvider implements ModelProvider {
           }
         : {}),
     };
+    if (this.opts.promptCache !== false) markCacheBreakpoints(params);
     // No server-side `fallbacks`: a run must stay on the user's selected model.
     if (this.opts.effort) (params as unknown as Record<string, unknown>).output_config = { effort: this.opts.effort };
     return params;

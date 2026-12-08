@@ -10,9 +10,10 @@ import { currentVersions } from "../eval/tasks";
 import { gatherRepoContext } from "../core/context";
 import { LIVE_PROVIDERS, type DataPolicy } from "../core/disclosure";
 import { SYSTEM_PROMPT } from "../core/harness";
-import { modelCatalog } from "../core/models";
+import { modelCatalog, type ModelInfo, type Tier } from "../core/models";
 import { DEFAULT_SETTINGS, type RunSettings } from "../core/policy";
-import { estimateTokensLocal, loadRoutingConfig, routeTask, type RouteDecision, type RoutingConfig } from "../core/router";
+import { estimateTokensLocal, loadRoutingConfig, routeTask, withPrefs, type RouteDecision, type RoutingConfig } from "../core/router";
+import { getRoutingPrefs, healthCheck, recordRouteDecision } from "../store/routing";
 import { TOOL_SPECS } from "../core/tools";
 import { checkOutputDir, createOutputDir, type OutputDirCheck } from "../core/outputDir";
 import { inspectSource, prepareRunDirs } from "../core/workspace";
@@ -86,32 +87,56 @@ export function planRoute(
   const task = String(input.task ?? "").trim();
   if (!task) throw new Error("Task must not be empty.");
   const source = continuation?.source ?? resolveSource(paths, input.source);
-  const baseConfig = loadRoutingConfig();
+  // Milestone 15: the install's Auto choices (Settings → Models & routing) over config/routing.json.
+  const baseConfig = withPrefs(loadRoutingConfig(), getRoutingPrefs(db));
   // With nothing connected, a chat falls back to the scripted demo CHAT model (it says plainly that it is a demo).
   const config = source.kind === "chat" ? { ...baseConfig, scriptedFallbackModel: "mock-chat-v1" } : baseConfig;
-  if (source.dir) inspectSource(source.dir); // throws if too large
+  const sourceInfo = source.dir ? inspectSource(source.dir) : undefined; // throws if too large
   const settings = sanitizeSettings(input.settings);
   const policy = sanitizePolicy(input.dataPolicy, config);
   const connections = new ConnectionStore(db, paths.dataDir);
   if (file && input.modelId !== "auto") requireAttachmentSupport(findModelWith(connections, input.modelId)?.provider);
+  // Rules are interpreted locally and shown before the run starts.
+  const constraints = buildLedger(continuation?.message ?? task, String(input.rules ?? ""), source.dir);
+  // A follow-up keeps the chat's connection for the chat's own model only (Auto may pick another model).
+  const pinFor = (m: { id: string }) => (continuation?.connectionId && (!continuation.pinnedModelId || m.id === continuation.pinnedModelId) ? continuation.connectionId : undefined);
+  const estimatedInputTokens = estimateFirstRequestTokens(task, source.dir) + attachmentTokens(file);
+  const difficulty = {
+    chatOnly: source.kind === "chat",
+    hasAttachment: Boolean(file),
+    fileCount: sourceInfo?.files ?? 0,
+    ruleCount: constraints.length,
+    historyTurns: continuation?.historyTurns ?? 0,
+    previousFailed: continuation?.previousFailed ?? false,
+    team: settings.orchestration === "team",
+  };
   const decision = routeTask({
     task,
     selection: String(input.modelId || "auto"),
-    estimatedInputTokens: estimateFirstRequestTokens(task, source.dir) + attachmentTokens(file),
+    estimatedInputTokens,
     settings,
     policy,
     catalog: catalogWith(connections).filter(m => !file || supportsAttachments(m.provider)),
-    connections: (m) => connectionForModel(connections, m, continuation?.connectionId),
+    connections: (m) => connectionForModel(connections, m, pinFor(m)),
     // Only results from the current fixture + grader versions are comparable; mock rows never count for live routing.
     benchmarks: benchmarkSummaries(db, safeCurrentVersions()),
     config,
+    difficulty,
+    sticky: continuation?.sticky,
+    health: healthCheck(db),
   });
-  // Rules are interpreted locally and shown before the run starts.
-  const constraints = buildLedger(continuation?.message ?? task, String(input.rules ?? ""), source.dir);
+  // Kept with the decision so the worker can re-route after the tie-breaker answers.
+  if (decision.mode === "auto") decision.routeInputs = { difficulty, estimatedInputTokens };
   const model = findModelWith(connections, decision.modelId)!;
-  const mc = connectionForModel(connections, model, continuation?.connectionId);
-  const connection: RunConnectionInfo = {
-    needsConnection: Boolean(decision.needsConnection),
+  const connection = connectionInfoFor(connections, model, pinFor(model), Boolean(decision.needsConnection));
+  return { decision, policy, settings, source, constraints, connection };
+}
+
+/** Which connection a run of this model uses and how it is billed (stored with the route, shown before every live run). */
+export function connectionInfoFor(connections: ConnectionStore, model: ModelInfo, connectionId?: string, needsConnection = false): RunConnectionInfo {
+  const mc = connectionForModel(connections, model, connectionId);
+  return {
+    needsConnection,
     reason: mc.reason,
     connectionId: mc.available ? mc.connection?.id : undefined,
     connectionLabel: mc.connection?.label,
@@ -120,10 +145,9 @@ export function planRoute(
     developer: model.developer,
     host: model.host,
   };
-  return { decision, policy, settings, source, constraints, connection };
 }
 
-function safeCurrentVersions() {
+export function safeCurrentVersions() {
   try {
     return currentVersions();
   } catch {
@@ -144,12 +168,20 @@ export function newRunId(): string {
   return `run_${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}_${crypto.randomBytes(3).toString("hex")}`;
 }
 
-interface ChatContinuation {
+export interface ChatContinuation {
   source: ResolvedSource;
   connectionId?: string;
   message: string;
   /** The worker assembles the earlier conversation for the answering model when this turn starts (Milestone 10). */
   chatHistory?: boolean;
+  // ---- Milestone 15 (chat on Auto) ----
+  /** `connectionId` applies to this model only (Auto may pick another one). */
+  pinnedModelId?: string;
+  /** The chat's current model, its tier and how long the chat has been idle. */
+  sticky?: { modelId: string; tier: Tier; idleMs: number };
+  historyTurns?: number;
+  previousFailed?: boolean;
+  rootId?: string;
 }
 
 interface ResolvedSource {
@@ -269,6 +301,8 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
         : {}),
     });
     if (file) saveAttachment(db, "run_id", runId, file);
+    // Milestone 15: routing outcome log (decision now; status, verdict and cost when the turn ends).
+    recordRouteDecision(db, runId, continuation?.rootId ?? runId, decision);
   }).immediate();
   appendEvent(db, runId, {
     type: "run_queued",
@@ -289,7 +323,10 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
       category: decision.classification.label,
       explanation: decision.explanation,
       allowedProviders: policy.allowedProviders,
-      note: "Decided locally; the task was not sent to any provider to choose.",
+      ...(decision.tier ? { tier: decision.tier, score: decision.difficulty?.score, workType: decision.difficulty?.workType, signals: decision.difficulty?.signals, sticky: decision.sticky, preference: decision.preference } : {}),
+      note: decision.tieBreak?.state === "pending"
+        ? "Decided locally for now; the local rules couldn't tell, so a small model judges this message just before the turn starts."
+        : "Decided locally; the task was not sent to any provider to choose.",
     },
   });
   if (imported) attachImport(db, runId, imported);

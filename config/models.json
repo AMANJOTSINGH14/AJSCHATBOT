@@ -1,5 +1,5 @@
 {
-  "_readme": "Live models Handoff Lab can use. Edit prices/limits here; they drive cost estimates, budget checks and routing. Prices are USD per 1M tokens and are NOT fetched automatically: re-check the priceSource before relying on them. 'contextWindow' is the limit Handoff Lab enforces (it may be lower than the provider's maximum on purpose, see 'contextNote'). 'freeTier' marks models whose provider documents a free inference tier (source + date); whether YOUR account is on it is a separate question (see docs/PROVIDERS.md). 'developer'/'host' are shown in the UI.",
+  "_readme": "Live models Handoff Lab can use. Edit prices/limits here; they drive cost estimates, budget checks and routing. Prices are USD per 1M tokens and are NOT fetched automatically: re-check the priceSource before relying on them. 'contextWindow' is the limit Handoff Lab enforces (it may be lower than the provider's maximum on purpose, see 'contextNote'). 'freeTier' marks models whose provider documents a free inference tier (source + date); whether YOUR account is on it is a separate question (see docs/PROVIDERS.md). 'developer'/'host' are shown in the UI. 'card' (Milestone 15): routing tier (light | standard | heavy), strengths and 'when to use' (AJS's own judgement, editable), and the same-tier failover model. pricing.cacheReadPerMTok / cacheWritePerMTok price cached input; see 'cacheSource' for where each figure comes from.",
   "models": [
     {
       "id": "claude-opus-5-5",
@@ -9,7 +9,9 @@
       "maxOutputTokens": 16000,
       "pricing": {
         "inputPerMTok": 4,
-        "outputPerMTok": 20
+        "outputPerMTok": 20,
+        "cacheReadPerMTok": 0.4,
+        "cacheWritePerMTok": 5
       },
       "capabilities": {
         "tools": true,
@@ -18,7 +20,15 @@
       "options": {
         "effort": "high"
       },
-      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)"
+      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)",
+      "cacheSource": "Anthropic prompt-caching rule: cache reads 0.1x and 5-minute cache writes 1.25x the input price. Re-check before relying on it.",
+      "card": {
+        "tier": "heavy",
+        "strengths": "Deepest reasoning of the Claude models; careful multi-step tool use and long multi-file changes.",
+        "whenToUse": "Hard bugs, architecture and design, security-sensitive or multi-step coding work.",
+        "failoverTo": "gpt-6.2-astra",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "claude-sonnet-5-5",
@@ -28,14 +38,24 @@
       "maxOutputTokens": 16000,
       "pricing": {
         "inputPerMTok": 2,
-        "outputPerMTok": 10
+        "outputPerMTok": 10,
+        "cacheReadPerMTok": 0.2,
+        "cacheWritePerMTok": 2.5
       },
       "capabilities": {
         "tools": true,
         "reasoning": true
       },
       "options": {},
-      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)"
+      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)",
+      "cacheSource": "Anthropic prompt-caching rule: cache reads 0.1x and 5-minute cache writes 1.25x the input price. Re-check before relying on it.",
+      "card": {
+        "tier": "standard",
+        "strengths": "Strong everyday coding and tool use at half Opus's price.",
+        "whenToUse": "Normal features, fixes, reviews and explanations of real code.",
+        "failoverTo": "gpt-6.2-sol",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "claude-haiku-5-5",
@@ -46,14 +66,24 @@
       "maxOutputTokens": 16000,
       "pricing": {
         "inputPerMTok": 0.1,
-        "outputPerMTok": 0.5
+        "outputPerMTok": 0.5,
+        "cacheReadPerMTok": 0.01,
+        "cacheWritePerMTok": 0.125
       },
       "capabilities": {
         "tools": true,
         "reasoning": true
       },
       "options": {},
-      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)"
+      "priceSource": "Anthropic list price (claude-api reference table cached 2026-11-03)",
+      "cacheSource": "Anthropic prompt-caching rule: cache reads 0.1x and 5-minute cache writes 1.25x the input price. Re-check before relying on it.",
+      "card": {
+        "tier": "light",
+        "strengths": "Very fast and very cheap; fine for short, clear requests.",
+        "whenToUse": "Quick questions, small edits, rewording, short summaries.",
+        "failoverTo": "gpt-5.4-mini",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "gpt-6.2-astra",
@@ -64,14 +94,24 @@
       "maxOutputTokens": 16000,
       "pricing": {
         "inputPerMTok": 8,
-        "outputPerMTok": 40
+        "outputPerMTok": 40,
+        "cacheReadPerMTok": 0.8,
+        "cacheWritePerMTok": 8
       },
       "capabilities": {
         "tools": true,
         "reasoning": true
       },
       "options": {},
-      "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04"
+      "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04",
+      "cacheSource": "Assumed: cached input at 0.1x the input price (OpenAI's discount for recent models), no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "heavy",
+        "strengths": "OpenAI's largest model here; deep reasoning on hard problems.",
+        "whenToUse": "Hard bugs, architecture and design, long multi-step coding work.",
+        "failoverTo": "claude-opus-5-5",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "gpt-6.2-sol",
@@ -82,7 +122,9 @@
       "maxOutputTokens": 16000,
       "pricing": {
         "inputPerMTok": 2,
-        "outputPerMTok": 10
+        "outputPerMTok": 10,
+        "cacheReadPerMTok": 0.2,
+        "cacheWritePerMTok": 2
       },
       "capabilities": {
         "tools": true,
@@ -90,7 +132,15 @@
       },
       "options": {},
       "priceSource": "developers.openai.com/api/docs/pricing (standard, short context), fetched 2026-12-04",
-      "liveVerified": "2026-12-05: real runs through AJS via Continue with ChatGPT (ChatGPT plan, not an API key; 3 succeeded chats)"
+      "liveVerified": "2026-12-05: real runs through AJS via Continue with ChatGPT (ChatGPT plan, not an API key; 3 succeeded chats)",
+      "cacheSource": "Assumed: cached input at 0.1x the input price (OpenAI's discount for recent models), no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "standard",
+        "strengths": "Strong general coding and tool use.",
+        "whenToUse": "Normal features, fixes, reviews and explanations of real code.",
+        "failoverTo": "claude-sonnet-5-5",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "gpt-5.4-mini",
@@ -101,14 +151,24 @@
       "maxOutputTokens": 16000,
       "pricing": {
         "inputPerMTok": 0.75,
-        "outputPerMTok": 4.5
+        "outputPerMTok": 4.5,
+        "cacheReadPerMTok": 0.075,
+        "cacheWritePerMTok": 0.75
       },
       "capabilities": {
         "tools": true,
         "reasoning": true
       },
       "options": {},
-      "priceSource": "developers.openai.com/api/docs/pricing (standard), fetched 2026-12-04"
+      "priceSource": "developers.openai.com/api/docs/pricing (standard), fetched 2026-12-04",
+      "cacheSource": "Assumed: cached input at 0.1x the input price (OpenAI's discount for recent models), no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "light",
+        "strengths": "Small, fast and cheap.",
+        "whenToUse": "Quick questions, small edits, rewording, short summaries.",
+        "failoverTo": "claude-haiku-5-5",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "gemini-3.5-flash-lite",
@@ -120,7 +180,9 @@
       "maxOutputTokens": 8192,
       "pricing": {
         "inputPerMTok": 0.3,
-        "outputPerMTok": 2.5
+        "outputPerMTok": 2.5,
+        "cacheReadPerMTok": 0.075,
+        "cacheWritePerMTok": 0.3
       },
       "capabilities": {
         "tools": true,
@@ -133,7 +195,15 @@
         "checked": "2026-12-05",
         "note": "Free-tier request limits are per project and not published in the docs; see https://aistudio.google.com/rate-limit. Free-tier data may be used to improve Google products."
       },
-      "liveVerified": "2026-12-05: real runs through AJS with the user's Gemini API key (7 succeeded: chats, a project run with tool calls, an image attachment)"
+      "liveVerified": "2026-12-05: real runs through AJS with the user's Gemini API key (7 succeeded: chats, a project run with tool calls, an image attachment)",
+      "cacheSource": "Assumed: implicit-cache hits at 0.25x the input price, no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "light",
+        "strengths": "Fastest and cheapest Gemini model here; documented free tier; 1M-token window.",
+        "whenToUse": "Quick questions and summaries, including very long pasted text.",
+        "failoverTo": "openai/gpt-oss-20b",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "gemini-3.6-flash",
@@ -145,7 +215,9 @@
       "maxOutputTokens": 8192,
       "pricing": {
         "inputPerMTok": 0.75,
-        "outputPerMTok": 3.75
+        "outputPerMTok": 3.75,
+        "cacheReadPerMTok": 0.1875,
+        "cacheWritePerMTok": 0.75
       },
       "capabilities": {
         "tools": true,
@@ -157,6 +229,14 @@
         "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash (free tier: \"Free of charge\"; function calling supported)",
         "checked": "2026-12-05",
         "note": "Free-tier request limits are per project and not published in the docs."
+      },
+      "cacheSource": "Assumed: implicit-cache hits at 0.25x the input price, no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "standard",
+        "strengths": "Capable general model with a 1M-token window; documented free tier.",
+        "whenToUse": "Normal coding and explanations, especially with large inputs.",
+        "failoverTo": "openai/gpt-oss-120b",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
       }
     },
     {
@@ -169,7 +249,9 @@
       "maxOutputTokens": 8192,
       "pricing": {
         "inputPerMTok": 0.33,
-        "outputPerMTok": 0.71
+        "outputPerMTok": 0.71,
+        "cacheReadPerMTok": 0.165,
+        "cacheWritePerMTok": 0.33
       },
       "capabilities": {
         "tools": true,
@@ -182,7 +264,15 @@
         "checked": "2026-12-05",
         "note": "Groq's docs show inconsistent Free-plan numbers (30 RPM / 1K RPD / 8K TPM / 200K TPD in the table); your real limits: https://console.groq.com/settings/limits."
       },
-      "liveVerified": "2026-12-05: real runs through AJS with the user's Groq API key (6 succeeded chats)"
+      "liveVerified": "2026-12-05: real runs through AJS with the user's Groq API key (6 succeeded chats)",
+      "cacheSource": "Assumed: cached input at 0.5x the input price where Groq caches, no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "standard",
+        "strengths": "Open-weight model served very fast by Groq; low price; documented free tier.",
+        "whenToUse": "Normal coding questions and small-to-medium changes.",
+        "failoverTo": "gemini-3.6-flash",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
+      }
     },
     {
       "id": "openai/gpt-oss-20b",
@@ -194,7 +284,9 @@
       "maxOutputTokens": 8192,
       "pricing": {
         "inputPerMTok": 0.17,
-        "outputPerMTok": 0.36
+        "outputPerMTok": 0.36,
+        "cacheReadPerMTok": 0.085,
+        "cacheWritePerMTok": 0.17
       },
       "capabilities": {
         "tools": true,
@@ -205,6 +297,14 @@
       "freeTier": {
         "source": "https://console.groq.com/docs/rate-limits (Free plan limits listed for openai/gpt-oss-20b)",
         "checked": "2026-12-05"
+      },
+      "cacheSource": "Assumed: cached input at 0.5x the input price where Groq caches, no write surcharge. Not verified for this model; re-check.",
+      "card": {
+        "tier": "light",
+        "strengths": "Small open-weight model, very fast on Groq; documented free tier.",
+        "whenToUse": "Quick questions, classification, short answers.",
+        "failoverTo": "gemini-3.5-flash-lite",
+        "note": "Tier, strengths and 'when to use' are AJS's own judgement (from price and model family), not provider claims. Edit them here."
       }
     }
   ]

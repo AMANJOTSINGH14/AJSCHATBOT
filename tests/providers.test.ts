@@ -93,12 +93,13 @@ const startRun = (env: Env, extra: Record<string, unknown> = {}) =>
   env.api("POST", "/api/runs", { task: `Fix the bug ${MARKER}`, source: { kind: "fixture", name: "hello-service" }, modelId: "auto", ...extra });
 
 describe("only the selected provider receives the task (acceptance)", () => {
-  it("Auto → default Anthropic model: OpenAI receives nothing, every Anthropic request is gated and logged", async () => {
+  it("Auto → cheapest standard model (Anthropic here): OpenAI receives nothing, every Anthropic request is gated and logged", async () => {
     const env = await makeEnv({ anthropic: new FakeHttp(anthropicAgent), openai: new FakeHttp(openaiAgent) });
 
     // The preview is local: no provider is contacted to choose.
     const preview = await env.api("POST", "/api/route/preview", { task: `Fix the bug ${MARKER}`, source: { kind: "fixture", name: "hello-service" }, modelId: "auto" });
-    expect(preview.body.route).toMatchObject({ modelId: "claude-opus-5-5", basis: "default" });
+    // Milestone 15: a project bug fix scores "standard"; Sonnet and gpt-6.2-sol cost the same, the id breaks the tie.
+    expect(preview.body.route).toMatchObject({ modelId: "claude-sonnet-5-5", basis: "tier", tier: "standard" });
     expect(env.http.anthropic.requests.length + env.http.openai.requests.length).toBe(0);
 
     const { body } = await startRun(env);
@@ -107,19 +108,19 @@ describe("only the selected provider receives the task (acceptance)", () => {
     expect(env.http.openai.requests).toHaveLength(0);
     expect(env.http.anthropic.requests).toHaveLength(2);
     expect(env.http.anthropic.bodiesContaining(MARKER)).toBe(2);
-    for (const r of env.http.anthropic.requests) expect(r.body.model).toBe("claude-opus-5-5"); // same model for every call
+    for (const r of env.http.anthropic.requests) expect(r.body.model).toBe("claude-sonnet-5-5"); // same model for every call
     for (const key of Object.values(FAKE_KEYS)) {
       expect(env.http.anthropic.bodiesContaining(key)).toBe(0); // credentials never in bodies
     }
 
     const run = getRun(env.db, body.runId)!;
-    expect(run.model_id).toBe("claude-opus-5-5");
+    expect(run.model_id).toBe("claude-sonnet-5-5");
     expect(run.model_calls).toBe(2);
     expect(run.input_tokens).toBe(2000);
     expect(run.output_tokens).toBe(200);
-    expect(run.cost_usd).toBeCloseTo((2000 * 4 + 200 * 20) / 1e6, 8);
+    expect(run.cost_usd).toBeCloseTo((2000 * 2 + 200 * 10) / 1e6, 8);
     const route = JSON.parse(run.route!);
-    expect(route.explanation).toMatch(/configured default model claude-opus-5-5/);
+    expect(route.explanation).toMatch(/Cheapest eligible standard model for you: claude-sonnet-5-5/);
 
     const events = listEvents(env.db, body.runId);
     const transmissions = events.filter((e) => e.type === "provider_transmission");
@@ -133,7 +134,7 @@ describe("only the selected provider receives the task (acceptance)", () => {
   it("data policy 'OpenAI only' → Anthropic receives nothing", async () => {
     const env = await makeEnv({ anthropic: new FakeHttp(anthropicAgent), openai: new FakeHttp(openaiAgent) });
     const { body } = await startRun(env, { dataPolicy: { allowedProviders: ["openai"] } });
-    expect(body.route.modelId).toBe("gpt-6.2-astra");
+    expect(body.route.modelId).toBe("gpt-6.2-sol"); // standard tier, OpenAI only
     await waitForStatus(env.db, body.runId, "succeeded");
     expect(env.http.anthropic.requests).toHaveLength(0);
     expect(env.http.openai.requests).toHaveLength(2);

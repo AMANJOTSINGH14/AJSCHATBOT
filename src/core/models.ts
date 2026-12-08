@@ -39,6 +39,23 @@ export interface ModelInfo {
   freeTier?: { source: string; checked: string; note?: string };
   /** Only for scripted mocks. Live providers are built by providers/factory.ts. */
   createMock?: () => ModelProvider;
+  /** Model card (Milestone 15): routing tier, what it is good at, and its same-tier failover model. */
+  card?: ModelCard;
+  /** Where the cache prices come from (shown on the model card). */
+  cacheSource?: string;
+}
+
+export type Tier = "light" | "standard" | "heavy";
+export const TIERS: Tier[] = ["light", "standard", "heavy"];
+
+export interface ModelCard {
+  tier: Tier;
+  strengths: string;
+  whenToUse: string;
+  /** Same-tier model used for automatic failover (Auto runs only, when allowed). */
+  failoverTo?: string;
+  /** Who wrote this card / how sure it is. */
+  note?: string;
 }
 
 const FREE: Pricing = { inputPerMTok: 0, outputPerMTok: 0 };
@@ -119,6 +136,8 @@ interface ConfigModel {
   developer?: string;
   host?: string;
   freeTier?: { source: string; checked: string; note?: string };
+  card?: ModelCard;
+  cacheSource?: string;
 }
 
 export function loadLiveModels(file = path.join(repoRoot, "config", "models.json")): ModelInfo[] {
@@ -144,6 +163,8 @@ export function loadLiveModels(file = path.join(repoRoot, "config", "models.json
       developer: m.developer,
       host: m.host,
       freeTier: m.freeTier,
+      card: m.card,
+      cacheSource: m.cacheSource,
     };
   });
 }

@@ -24,6 +24,19 @@ export function planModel(slug: string): ModelInfo {
     teamCapable: true,
     developer: "OpenAI",
     host: "OpenAI",
+    card: planCard(slug),
+  };
+}
+
+/** Plan models come from the account, not config: their tier is a guess from the name (labelled so). */
+export function planCard(slug: string): NonNullable<ModelInfo["card"]> {
+  const s = slug.toLowerCase();
+  const tier = /astra|pro\b|-max/.test(s) ? "heavy" : /mini|nano|luna|lite/.test(s) ? "light" : "standard";
+  return {
+    tier,
+    strengths: "Reported by your ChatGPT plan; uses your plan allowance instead of per-token billing.",
+    whenToUse: tier === "heavy" ? "Hard or long coding work." : tier === "light" ? "Quick questions and small edits." : "Normal coding and explanations.",
+    note: `Tier guessed from the model name "${slug}" (no card in config/models.json).`,
   };
 }
 

@@ -173,3 +173,35 @@ button.secondary { color: var(--text); border-color: var(--border); }
 .composer-tools > .model-chip { flex-shrink: 1; }
 .composer-tools .tool-chip, .composer-tools .model-chip { padding: 5px 8px; }
 .composer-tools .review-toggle { padding: 3px 8px; }
+
+/* Milestone 15: routing badge, tier pills, model cards, Models & routing settings */
+.pill.tier.light { color: var(--ok); border-color: var(--ok); }
+.pill.tier.standard { color: var(--accent); border-color: var(--accent); }
+.pill.tier.heavy { color: var(--bad); border-color: var(--bad); }
+.turn-badge { display: inline-block; margin-left: 8px; font-size: 11px; position: relative; }
+.turn-badge > summary { list-style: none; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; background: var(--card); }
+.turn-badge > summary::-webkit-details-marker { display: none; }
+.turn-badge > summary:hover { background: var(--hover); }
+.turn-badge > summary .pill { margin-left: 0; }
+.turn-badge[open] > summary { color: var(--text); }
+.turn-badge-body { position: absolute; z-index: 20; left: 0; top: calc(100% + 6px); width: min(520px, 86vw); background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; box-shadow: 0 6px 24px #0000001f; font-size: 12.5px; font-weight: 400; color: var(--text); }
+.turn-badge-body dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 6px; }
+.turn-badge-body dt { color: var(--muted); }
+.turn-badge-body dd { margin: 0; }
+.turn-badge-body ul { margin: 2px 0 0; padding-left: 16px; }
+.turn-badge-body p { margin: 6px 0 0; font-size: 12px; }
+.card.escalate { border-color: var(--warn); margin: 10px 0; }
+.card.escalate p { margin: 6px 0 10px; font-size: 13px; }
+.routing-settings fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin: 0 0 14px; display: grid; gap: 6px; }
+.routing-settings label.pref small { margin-left: 4px; }
+.routing-settings .toggle-hint { display: block; margin: -2px 0 6px 24px; }
+.routing-settings input.money { width: 80px; }
+.routing-settings h4 { margin: 14px 0 6px; font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.model-card { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; margin-bottom: 6px; background: var(--card); }
+.model-card > summary { cursor: pointer; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+.model-card dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 12.5px; margin: 8px 0 2px; }
+.model-card dt { color: var(--muted); }
+.model-card dd { margin: 0; }
+.routing-log { width: 100%; border-collapse: collapse; font-size: 12px; }
+.routing-log th, .routing-log td { border-bottom: 1px solid var(--border); padding: 4px 6px; text-align: left; }
+@media (max-width: 640px) { .turn-badge-body { left: auto; right: -40px; } }

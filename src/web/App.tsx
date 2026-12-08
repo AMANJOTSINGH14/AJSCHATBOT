@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChatAnswer, Composer, Icon, Mark, SettingsDialog, type SettingsTab } from "./ChatUI";
+import { EscalateCard, parseRoute, RoutingSettings, routingEventLine, TierPill, TurnBadge, type CardModel, type TurnRouting } from "./Routing";
 import { AttachmentPicker, attachmentPrompt, encodeAttachment, type DraftAttachment } from "./AttachmentPicker";
 import { supportsAttachments } from "../core/attachments";
 import { account, logout, restricted, signedOut } from "./hostedAccount";
@@ -115,6 +116,8 @@ interface RouteDecision {
   benchmark?: { passes: number; runs: number; passRate: number };
   candidates: Candidate[];
   estimate: { inputTokens: number; reservedOutputTokens: number; firstCallMaxCostUsd: number; maxCostUsd: number };
+  /** Milestone 15: the difficulty tier Auto chose. */
+  tier?: "light" | "standard" | "heavy";
 }
 export interface RunRow {
   id: string;
@@ -195,7 +198,7 @@ interface FileChange {
   binary: boolean;
   patch: string;
 }
-interface ChatTurn {
+interface ChatTurn extends TurnRouting {
   attachment_type?: string | null;
   attachment_name?: string | null;
   id: string;
@@ -587,7 +590,8 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
     : hostedPerson ? { kind: "empty", ...(localDir && !downloadOnly ? { localFolder: localDir.name } : { downloadOnly: true }) } : { kind: "empty", outputDir: saveDir };
   // The model button next to Send: only the models usable right now (hosted people: the ones the admin
   // gave them; otherwise every connected model, or the scripted mocks when nothing is connected).
-  // The full list, including Auto, stays in Settings → Project & model.
+  // Auto is offered here too (local app only: hosted people use the models the admin gave them).
+  // The full list stays in Settings → Project & model.
   const usableNow = (() => {
     if (config.allowedModels) return config.models.filter((m) => config.allowedModels!.includes(m.id));
     const connected = config.models.filter((m) => !m.scripted && m.available && !m.billingBlocked);
@@ -596,8 +600,11 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   const picked = config.models.find((m) => m.id === modelId);
   const selectedModel = picked;
   const chipModels = !config.allowedModels && picked && !usableNow.includes(picked) && modelId !== "auto" ? [...usableNow, picked] : usableNow;
-  const chosenModel = chipModels.find((m) => m.id === modelId) ?? chipModels[0];
-  const effectiveModelId = chosenModel?.id ?? modelId;
+  const canAuto = !config.allowedModels;
+  const isAuto = canAuto && modelId === "auto";
+  // On Auto there is no chosen model yet: the server routes each message (and, with a file, only to models that accept it).
+  const chosenModel = isAuto ? undefined : chipModels.find((m) => m.id === modelId) ?? chipModels[0];
+  const effectiveModelId = isAuto ? "auto" : chosenModel?.id ?? modelId;
   // Choosing a model is consent to send this chat to its provider (as when switching models in a chat).
   const allowedProviders = chosenModel && !chosenModel.scripted && !allowed.includes(chosenModel.provider as LiveProvider) ? [...allowed, chosenModel.provider as LiveProvider] : allowed;
   const payload = {
@@ -714,24 +721,25 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
       <div className="welcome-mark"><Mark label="AJS" /></div>
       <h1>What are we working on?</h1>
       <p className="welcome-sub">{restricted ? "Start a private chat or import context from a previous one." : "Ask a question or give your coding agent a task."}</p>
-      <Composer placeholder={sourceKind === "chat" ? "Message AJS… (just chat: no project, no tools)" : undefined} value={task} onChange={setTask} send={run} disabled={!payload.task || sending || (!!file && !supportsAttachments(chosenModel?.provider)) || missingFolder || Boolean(previewKey === payloadKey && preview?.error)}>
+      <Composer placeholder={sourceKind === "chat" ? "Message AJS… (just chat: no project, no tools)" : undefined} value={task} onChange={setTask} send={run} disabled={!payload.task || sending || (!!file && !isAuto && !supportsAttachments(chosenModel?.provider)) || missingFolder || Boolean(previewKey === payloadKey && preview?.error)}>
         <button type="button" className="tool-chip" onClick={() => onTab("Project & model")}><Icon name="folder" /><span>{sourceName}</span></button>
-        <label className="model-chip" title="Model for this chat (all models and Auto: Settings → Project & model)">
+        <label className="model-chip" title={isAuto ? "Auto picks the model for each message (Settings → Models & routing)" : "Model for this chat (all models: Settings → Project & model)"}>
           <span className="sr-only">Model for this chat</span>
-          <select aria-label="Model for this chat" value={chosenModel?.id ?? ""} disabled={!chipModels.length} onChange={(e) => { settingsChanged.current = true; setModelId(e.target.value); }}>
-            {!chipModels.length && <option value="">No models available</option>}
+          <select aria-label="Model for this chat" value={isAuto ? "auto" : chosenModel?.id ?? ""} disabled={!chipModels.length && !canAuto} onChange={(e) => { settingsChanged.current = true; setModelId(e.target.value); }}>
+            {canAuto && <option value="auto">Auto</option>}
+            {!chipModels.length && !canAuto && <option value="">No models available</option>}
             {chipModels.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
         </label>
         {sourceKind === "empty" && <ReviewToggle on={reviewFirst} onChange={setReviewFirst} />}
-        {config.attachmentsEnabled && <AttachmentPicker file={file} provider={chosenModel?.provider} sending={sending} onChange={setFile} onError={setError} />}
+        {config.attachmentsEnabled && <AttachmentPicker file={file} provider={chosenModel?.provider} anyModel={isAuto} sending={sending} onChange={setFile} onError={setError} />}
         {!pendingImport && <button type="button" className="tool-chip" title="Load an exported context file as background for this new chat" onClick={onChooseImport}><Icon name="upload" /><span>Import context</span></button>}
       </Composer>
       {pendingImport && <ContextChip title={pendingImport.title} covers={pendingImport.covers} tokens={pendingImport.tokens} pending={pendingImport.pending} note="Loaded once as background into this new chat; it starts with your next message." onRemove={onImportUsed} />}
       {sourceKind === "empty" && saveDirField}
       {sourceKind === "path" && folderField}
       {task.trim() && missingFolder && <p className="hint" role="status">{sourceKind === "empty" ? "Choose where to save the new project first: sending is off until you do." : "Enter the folder or repository path first: sending is off until you do."}</p>}
-      {payload.task && preview?.route && <details className="route-info"><summary>{preview.route.modelId} · {preview.connection?.billing.label ?? preview.route.provider} · Run details</summary>
+      {payload.task && preview?.route && <details className="route-info"><summary>{preview.route.modelId}{preview.route.tier ? <> <TierPill tier={preview.route.tier} /></> : null} · {preview.connection?.billing.label ?? preview.route.provider} · Run details</summary>
         <p>{preview.route.explanation}</p>{preview.connection && <ConnectionLine info={preview.connection} provider={preview.route.provider} />}
         <small>Estimated first call up to ${preview.route.estimate.firstCallMaxCostUsd.toFixed(4)} · run limit ${preview.route.estimate.maxCostUsd}</small>
         {Boolean(preview.constraints?.length) && <ConstraintList constraints={preview.constraints!} title="Pinned rules" />}
@@ -746,6 +754,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
     </div></div>}
     {tab && <SettingsDialog tab={tab} onTab={onTab} close={close}>
       {tab === "Connections & billing" && <SettingsView />}
+      {tab === "Models & routing" && <RoutingSettings models={config.models as CardModel[]} />}
       {tab === "Project & model" && <div onChangeCapture={() => { settingsChanged.current = true; }}><h3>New chat defaults</h3>
       {!restricted && <fieldset className="source-options">
         <legend>What should this chat work on?</legend>
@@ -934,10 +943,13 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
   const [reviewFirst, setReviewFirst] = useState(false);
   const run = detail.run;
   // The model for the NEXT message. Changing it is always your explicit choice; the chat so far is carried over.
-  const [nextModel, setNextModel] = useState(run.model_id);
-  useEffect(() => setNextModel(run.model_id), [run.model_id]);
+  // Milestone 15: a chat on Auto keeps Auto (each message is routed again); picking a model makes it manual.
+  const onAuto = parseRoute(run.route)?.mode === "auto" && !restricted;
+  const current = onAuto ? "auto" : run.model_id;
+  const [nextModel, setNextModel] = useState(current);
+  useEffect(() => setNextModel(current), [current]);
   const choices = models.filter((m) => m.id === run.model_id || (allowedModels ? allowedModels.includes(m.id) : m.available && !m.billingBlocked && (!m.scripted || run.provider === "mock")));
-  const chosen = models.find((m) => m.id === nextModel);
+  const chosen = models.find((m) => m.id === (nextModel === "auto" ? run.model_id : nextModel));
   const turns = detail.turns;
   const index = turns.findIndex(t => t.id === run.id);
   const latest = turns[turns.length - 1];
@@ -968,7 +980,7 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
         await syncTurnToFolder(run.id, localDir);
         await api(`/api/runs/${run.id}/folder-snapshot`, { method: "POST", body: JSON.stringify({ files: await readFolder(localDir) }) });
       }
-      const r = await api<{ queued: true } | { queued: false; runId: string }>(`/api/runs/${run.id}/messages`, { method: "POST", body: JSON.stringify({ message: attachmentPrompt(message, file), attachment: await encodeAttachment(file), ...(nextModel !== run.model_id ? { modelId: nextModel } : {}), ...(run.output_dir && reviewFirst ? { reviewBeforeSave: true } : {}) }) });
+      const r = await api<{ queued: true } | { queued: false; runId: string }>(`/api/runs/${run.id}/messages`, { method: "POST", body: JSON.stringify({ message: attachmentPrompt(message, file), attachment: await encodeAttachment(file), ...(nextModel !== current ? { modelId: nextModel } : {}), ...(run.output_dir && reviewFirst ? { reviewBeforeSave: true } : {}) }) });
       setFile(null);
       setMessage("");
       setReviewFirst(false);
@@ -988,7 +1000,7 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
   return <div className="thread">
     <div className="transcript">{turns.slice(0, index + 1).map(t => <article key={t.id} ref={t.id === run.id ? anchor : undefined}>
       <div className="user-message">{t.message}{t.attachment_name && <small className="sent-attachment"><Icon name="paperclip" />{t.attachment_name}{latest.id === run.id && <button type="button" className="link" disabled={sending} onClick={() => { setFile({ fromTurn: t.id, name: t.attachment_name!, type: t.attachment_type! }); setError(""); }}>Attach again</button>}</small>}</div>
-      <div className="assistant-tag"><Mark /><b>AJS</b>{t.model_id && <span className="turn-model">{t.model_id}</span>}{t.id === run.id && <span className={`status ${run.status}`}>{run.status.replace(/_/g, " ")}</span>}</div>
+      <div className="assistant-tag"><Mark /><b>AJS</b>{t.model_id && <span className="turn-model">{t.model_id}</span>}{t.id === run.id && <span className={`status ${run.status}`}>{run.status.replace(/_/g, " ")}</span>}<TurnBadge turn={t} modelId={t.model_id} /></div>
       <div className="answer">{t.final_text ? <ChatAnswer text={t.final_text} /> : (t.status === "running" ? "Working on your request…" : t.status === "queued" ? "Waiting for the worker…" : t.status === "paused" ? "This run needs your attention." : t.status === "awaiting_approval" ? "A tool is waiting for your approval." : "This turn ended without a final reply.")}</div>
       {t.id !== run.id && <button className="link" onClick={() => onNavigate(t.id)}>View run details</button>}
     </article>)}
@@ -1007,16 +1019,17 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
         <label className="reply-model">
           <span className="sr-only">Model for your next message</span>
           <select aria-label="Model for your next message" value={nextModel} onChange={(e) => setNextModel(e.target.value)}>
+            {!restricted && <option value="auto">Auto{onAuto ? ` (now ${run.model_id})` : ""}</option>}
             {choices.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.label}
-                {m.id === run.model_id ? " (current)" : ""}
+                {m.id === run.model_id && !onAuto ? " (current)" : ""}
               </option>
             ))}
           </select>
           <small>
-            {chosen?.scripted ? "Scripted mock · $0" : chosen?.billing?.label ?? `up to ${JSON.parse(run.settings).maxCostUsd} per turn`}
-            {nextModel !== run.model_id ? " · switching models: the chat so far goes to the new model" : ""}
+            {nextModel === "auto" ? "Auto picks per message (cheapest fitting model; stays put unless the message needs more)" : chosen?.scripted ? "Scripted mock · $0" : chosen?.billing?.label ?? `up to ${JSON.parse(run.settings).maxCostUsd} per turn`}
+            {nextModel !== current && nextModel !== "auto" && nextModel !== run.model_id ? " · switching models: the chat so far goes to the new model" : ""}
           </small>
         </label>
         {attachmentsEnabled && <AttachmentPicker file={file} provider={chosen?.provider} sending={sending} onChange={setFile} onError={setError} />}
@@ -1204,6 +1217,7 @@ function RunView({ detail, models, reload, onNavigate }: { detail: RunDetail; mo
         ) : (
           <PausedCard run={run} models={models} onRetry={() => post(`/api/runs/${run.id}/retry`)} onSwitch={(id) => post(`/api/runs/${run.id}/switch-model`, { modelId: id, approved: true })} />
         ))}
+      {!restricted && <EscalateCard run={run} onDone={(id) => (id === run.id ? void reload() : onNavigate(id))} />}
       {actionError && <div className="banner bad">{actionError}</div>}
       {detail.saveState?.state === "held" && <SaveDecisionCard run={run} state={detail.saveState} review={detail.reviews?.find((r) => r.id === detail.saveState?.reviewId)} onSave={() => post(`/api/runs/${run.id}/save-changes`)} onKeep={() => post(`/api/runs/${run.id}/keep-unsaved`)} />}
 
@@ -1687,6 +1701,8 @@ export function DiffView({ patch }: { patch: string }) {
 
 function EventLine({ event, onCompare }: { event: EventRow; onCompare?: (checkpointId: string, label: string) => void }) {
   const p = event.payload;
+  const routed = routingEventLine(event.type, p);
+  if (routed) return <>{routed}</>;
   switch (event.type) {
     case "waiting_for_connection":
       return <span className="warn">Waiting for you to connect {p.provider}: {p.reason}. The task, provider and model are kept.</span>;
@@ -1798,7 +1814,7 @@ function EventLine({ event, onCompare }: { event: EventRow; onCompare?: (checkpo
     case "route_decided":
       return (
         <span>
-          <b>Route:</b> <code>{p.modelId}</code> ({p.mode === p.basis ? p.mode : `${p.mode}, ${String(p.basis).replace("_", " ")}`}) <span className="muted">— decided locally; {p.category}</span>
+          <b>Route:</b> <code>{p.modelId}</code> ({p.mode === p.basis ? p.mode : `${p.mode}, ${String(p.basis).replace("_", " ")}`}){p.tier ? <> <TierPill tier={p.tier} /></> : null} <span className="muted">— {p.note ?? "decided locally"}; {p.workType ?? p.category}</span>
         </span>
       );
     case "worker_claimed":

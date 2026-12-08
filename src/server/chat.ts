@@ -8,6 +8,9 @@ import { findModelWith } from "../connections/catalog";
 import { ConnectionStore } from "../connections/store";
 import { appendEvent, getRun, TERMINAL_STATUSES, type Db, type RunRow } from "../store/db";
 import { isSaveHeld } from "../store/reviews";
+import { updateRouteOutcome } from "../store/routing";
+import type { Tier } from "../core/models";
+import type { RouteDecision } from "../core/router";
 import { enqueueRun } from "./runService";
 import { knownSecrets } from "./contextService";
 
@@ -19,6 +22,15 @@ export interface ChatTurn {
   status: string;
   /** The model that answered this turn (a chat can switch models between messages). */
   model_id: string;
+  // Milestone 15: what the per-turn routing badge shows.
+  route: string | null;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
 }
 
 /** Legacy runs and comparison branches are each a complete one-message chat. */
@@ -26,7 +38,8 @@ export function chatHistory(db: Db, id: string): ChatTurn[] {
   const link = db.prepare("SELECT root_id FROM chat_turns WHERE run_id = ?").get(id) as { root_id: string } | undefined;
   const root = link?.root_id ?? id;
   return db.prepare(`
-    SELECT r.id, COALESCE(t.message, r.task) AS message, r.final_text, r.status, r.model_id, a.name AS attachment_name, a.mime_type AS attachment_type
+    SELECT r.id, COALESCE(t.message, r.task) AS message, r.final_text, r.status, r.model_id, a.name AS attachment_name, a.mime_type AS attachment_type,
+           r.route, r.cost_usd, r.input_tokens, r.output_tokens, r.cached_tokens, r.created_at, r.started_at, r.finished_at
     FROM runs r LEFT JOIN chat_turns t ON t.run_id = r.id LEFT JOIN attachments a ON a.run_id = r.id
     WHERE r.id = ? OR t.root_id = ? ORDER BY r.rowid
   `).all(root, root) as ChatTurn[];
@@ -60,7 +73,15 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
     // starts, sized for the model that actually answers, reusing the chat's saved summary.
     const task = message;
     const rules = (JSON.parse(previous.constraints ?? "[]") as Constraint[]).map(c => c.text).join("\n");
-    const chosen = typeof modelId === "string" && modelId.trim() ? modelId.trim() : previous.model_id;
+    // Milestone 15: a chat on Auto stays on Auto (each message is routed again, with stickiness);
+    // choosing a model makes it manual; choosing "Auto" again turns Auto back on.
+    const previousRoute = previous.route ? (JSON.parse(previous.route) as RouteDecision) : null;
+    const explicit = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
+    if (explicit === "auto" || (!explicit && previousRoute?.mode === "auto")) {
+      return autoFollowUp(db, paths, previous, previousRoute, turns, task, rules, reviewBeforeSave, attachment);
+    }
+    if (explicit && previousRoute?.mode === "auto" && explicit !== previous.model_id) updateRouteOutcome(db, previous.id, { user_switched_next: 1 });
+    const chosen = explicit ?? previous.model_id;
     const switching = chosen !== previous.model_id;
     const policy = JSON.parse(previous.data_policy ?? '{"allowedProviders":[]}') as { allowedProviders: string[] };
     let addedProvider: string | undefined;
@@ -104,6 +125,56 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
     }
     return { runId: result.runId, modelId: chosen, switched: switching };
   }).immediate();
+}
+
+/** Where the next turn starts: a fresh snapshot of the save folder (Empty-folder projects) or the previous turn's workspace. */
+function continuationSource(previous: RunRow) {
+  return previous.output_dir
+    ? { kind: previous.source_kind, dir: null, label: previous.source_label, note: "Starts from a fresh snapshot of the save folder when this turn begins.", outputDir: previous.output_dir }
+    : { kind: previous.source_kind, dir: previous.workspace, label: previous.source_label, note: "Continued from the previous chat workspace." };
+}
+
+/**
+ * Milestone 15: the next message of a chat on Auto. Routed again like a new message (difficulty,
+ * preference, tie-breaker), but sticky: it stays on the chat's model for the same tier, moves up at
+ * once, and moves down only once the prompt cache has gone cold. Auto only picks among providers
+ * the chat may already use (no data-sharing change).
+ */
+function autoFollowUp(db: Db, paths: AppPaths, previous: RunRow, previousRoute: RouteDecision | null, turns: ChatTurn[], task: string, rules: string, reviewBeforeSave: boolean, attachment?: Attachment) {
+  const prevModel = findModelWith(new ConnectionStore(db, paths.dataDir), previous.model_id);
+  const tier: Tier = previousRoute?.tier ?? prevModel?.card?.tier ?? "standard";
+  const idleMs = Math.max(0, Date.now() - Date.parse(previous.finished_at ?? previous.created_at));
+  const result = enqueueRun(db, paths, {
+    task, rules, source: { kind: "chat" }, modelId: "auto",
+    settings: JSON.parse(previous.settings), dataPolicy: JSON.parse(previous.data_policy ?? '{"allowedProviders":[]}'),
+    reviewBeforeSave, attachment,
+  }, {
+    source: continuationSource(previous),
+    // The chat's connection, for the chat's own model only.
+    connectionId: previous.connection_id ?? undefined,
+    pinnedModelId: previous.model_id,
+    message: task,
+    chatHistory: true,
+    sticky: { modelId: previous.model_id, tier, idleMs },
+    historyTurns: turns.length,
+    previousFailed: ["failed", "checks_failed"].includes(previous.status),
+    rootId: turns[0].id,
+  });
+  db.prepare("INSERT INTO chat_turns(run_id, previous_id, root_id, message) VALUES (?, ?, ?, ?)").run(result.runId, previous.id, turns[0].id, task);
+  const to = result.route.modelId;
+  const switched = to !== previous.model_id;
+  if (switched) {
+    appendEvent(db, result.runId, {
+      type: "model_switched_in_chat",
+      payload: {
+        from: previous.model_id,
+        to,
+        auto: true,
+        note: `Auto moved this chat to ${to}${result.route.sticky ? ` (${result.route.sticky.reason})` : ""}. The earlier conversation goes with it (the chat's saved summary, if any, plus the recent messages verbatim).`,
+      },
+    });
+  }
+  return { runId: result.runId, modelId: to, switched };
 }
 
 // ---------------------------------------------------------------------------
@@ -167,9 +238,12 @@ export function postMessage(db: Db, paths: AppPaths, previousId: string, text: u
       return { queued: false as const, ...sendFollowUp(db, paths, previousId, message, modelId, reviewBeforeSave, attachment) };
     }
     // Check the chosen model now, so a typo doesn't wait in the queue only to fail later.
-    const chosen = typeof modelId === "string" && modelId.trim() ? modelId.trim() : attachment ? previous.model_id : null;
-    if (chosen && !findModelWith(new ConnectionStore(db, paths.dataDir), chosen)) throw new Error(`Unknown model "${chosen}".`);
-    if (attachment) requireAttachmentSupport(findModelWith(new ConnectionStore(db, paths.dataDir), chosen ?? previous.model_id)?.provider);
+    // A chat on Auto keeps Auto for queued messages (routing then skips models that can't read the attachment).
+    const onAuto = (previous.route ? (JSON.parse(previous.route) as RouteDecision).mode : "manual") === "auto";
+    const chosen = typeof modelId === "string" && modelId.trim() ? modelId.trim() : attachment && !onAuto ? previous.model_id : null;
+    const autoNext = chosen === "auto" || (!chosen && onAuto);
+    if (chosen && chosen !== "auto" && !findModelWith(new ConnectionStore(db, paths.dataDir), chosen)) throw new Error(`Unknown model "${chosen}".`);
+    if (attachment && !autoNext) requireAttachmentSupport(findModelWith(new ConnectionStore(db, paths.dataDir), chosen ?? previous.model_id)?.provider);
     const info = db.prepare(`INSERT INTO chat_queue(root_id, message, model_id, review_before_save, created_at) VALUES (?, ?, ?, ?, ?)`).run(root, message, chosen, reviewBeforeSave ? 1 : 0, new Date().toISOString());
     if (attachment) saveAttachment(db, "queue_id", Number(info.lastInsertRowid), attachment);
     appendEvent(db, previousId, {

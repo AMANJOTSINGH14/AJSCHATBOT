@@ -30,6 +30,10 @@ import { MockJudge } from "../core/providers/mockJudge";
 import { addReviewNote, claimQueuedReview, getReview, recoverOrphanedReviews, reviewUsage, type ReviewRow } from "../store/reviews";
 import type { RunState } from "../core/journal";
 import { appendEvent, getRun, insertCheckpoint, type Db, type RunRow } from "../store/db";
+import { HealthGuard } from "../core/providers/healthGuard";
+import { loadRoutingConfig } from "../core/router";
+import { recordCallFailure, recordCallSuccess } from "../store/routing";
+import { attemptFailover, maybeAutoEscalate, resolveTieBreak, tieBreakUsageOf } from "../server/routeService";
 import {
   claimNextRun,
   failRun,
@@ -73,6 +77,8 @@ export interface WorkerOptions {
   /** Data folder (for the connection store). Defaults to the folder that holds run directories. */
   dataDir?: string;
   log?: (msg: string) => void;
+  /** Test hook: per-call timeout (ms) instead of config/routing.json failover.callTimeoutMs. */
+  callTimeoutMs?: number;
 }
 
 export interface WorkerHandle {
@@ -125,9 +131,56 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       const provider = createProvider(model, { gate, ...opts.providerDeps, connection: pinned ? { record: pinned, store: connections } : undefined });
       // ChatGPT plan usage counts against the plan's allowance, not per-token API billing.
       const pricing = pinned?.method === "chatgpt_plan" ? { inputPerMTok: 0, outputPerMTok: 0 } : model.pricing;
-      return { ok: true, model, settings, provider: opts.wrapProvider?.(model, provider) ?? provider, pinned, pricing };
+      return { ok: true, model, settings, provider: guard(model, opts.wrapProvider?.(model, provider) ?? provider, emit), pinned, pricing };
     } catch (err) {
       return { ok: false, kind: err instanceof ProviderError ? err.kind : "unavailable", model, error: (err as Error).message };
+    }
+  };
+
+  /**
+   * Milestone 15: every call gets a timeout and reports its health. A model whose calls keep failing
+   * (rate limit / overload / server error / timeout) is skipped by Auto for a while (circuit breaker).
+   */
+  const routingConfig = loadRoutingConfig();
+  const guard = (model: ModelInfo, provider: ModelProvider, emit: (type: string, payload: Record<string, unknown>) => void): ModelProvider => {
+    const fo = routingConfig.failover;
+    return new HealthGuard(provider, {
+      timeoutMs: opts.callTimeoutMs ?? (model.capabilities.reasoning ? fo.reasoningCallTimeoutMs : fo.callTimeoutMs),
+      onSuccess: () => recordCallSuccess(db, model.id),
+      onFailure: (err) => {
+        const row = recordCallFailure(db, model.id, err.message, fo.breaker);
+        if (row.consecutive_failures === fo.breaker.failures) {
+          emit("circuit_opened", { modelId: model.id, failures: row.consecutive_failures, openMs: fo.breaker.openMs, lastError: err.message, note: `Auto skips ${model.id} for ${Math.round(fo.breaker.openMs / 1000)} s after ${row.consecutive_failures} failed calls in a row.` });
+        }
+      },
+    });
+  };
+
+  /** A provider for another model (the tie-breaker), with its OWN disclosure gate under the run's data-sharing policy. */
+  const providerForModel = (run: RunRow, model: ModelInfo, connectionId: string | undefined, emit: (type: string, payload: Record<string, unknown>) => void): ModelProvider => {
+    const connections = new ConnectionStore(db, opts.dataDir ?? path.dirname(path.dirname(run.run_dir)));
+    const policy: DataPolicy = run.data_policy ? JSON.parse(run.data_policy) : { allowedProviders: [] };
+    const gate = new DisclosureGate({
+      provider: model.provider,
+      modelId: model.id,
+      policy,
+      secrets: [...credentialValues(), ...connections.secrets.allValues()],
+      onTransmit: (t) => emit("provider_transmission", { ...t, purpose: "route_tiebreak" }),
+      onBlocked: (reason, t) => emit("provider_transmission_blocked", { reason, provider: t.provider, url: t.url }),
+    });
+    const record = connectionId ? connections.get(connectionId) : undefined;
+    const provider = createProvider(model, { gate, ...opts.providerDeps, connection: record ? { record, store: connections } : undefined });
+    return guard(model, opts.wrapProvider?.(model, provider) ?? provider, emit);
+  };
+  const pathsFor = (run: RunRow) => appPaths(opts.dataDir ?? path.dirname(path.dirname(run.run_dir)));
+
+  /** After a pause: an Auto run whose model kept failing continues on the same-tier failover model. */
+  const tryFailover = (run: RunRow) => {
+    try {
+      const r = attemptFailover(db, pathsFor(run), run.id);
+      if (r.to) log(`run ${run.id} failed over to ${r.to}: ${r.reason}`);
+    } catch (err) {
+      log(`failover check for ${run.id} failed: ${(err as Error).message}`);
     }
   };
 
@@ -234,6 +287,15 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         failRun(db, run.id, `Run was interrupted ${run.attempts - 1} times; giving up to avoid a crash loop.`);
         return;
       }
+      // Milestone 15: Auto couldn't classify this message locally → a small model judges it now,
+      // before anything else is sent; the run may move to another model (it hasn't started yet).
+      try {
+        const usage = await resolveTieBreak(db, pathsFor(run), run.id, { providerFor: (m, c) => providerForModel(run, m, c, emit), signal: controller.signal });
+        if (usage) run = getRun(db, run.id)!;
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+        emit("route_tiebreak_skipped", { note: `tie-breaker error: ${(err as Error).message}; the provisional choice stands` });
+      }
       const setup = providerForRun(run, emit);
       if (!setup.ok) {
         if (setup.kind === "catalog") failRun(db, run.id, setup.error);
@@ -291,6 +353,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         }
         if (prior.status === "paused") {
           pauseRun(db, run.id, prior.errorKind ?? "unavailable", prior.error, emit, model);
+          tryFailover(run);
           return;
         }
         finishRun(db, run.id, {
@@ -392,9 +455,10 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         if (decision.publish) saveToOutputDir(db, run, outcome.status, emit, decision.reviewId);
         else holdSave(db, run, decision.reason, decision.reviewId, emit);
       }
-      // Summary and review calls count in the turn's totals (calls, tokens, cost).
+      // Summary, review and tie-breaker calls count in the turn's totals (calls, tokens, cost).
       const reviews = reviewUsage(db, run.id);
-      for (const extra of [prior.usage, reviews]) {
+      const tieBreak = tieBreakUsageOf(getRun(db, run.id) ?? run);
+      for (const extra of [prior.usage, reviews, ...(tieBreak ? [tieBreak] : [])]) {
         if (!extra.calls) continue;
         outcome.usage = { inputTokens: outcome.usage.inputTokens + extra.inputTokens, outputTokens: outcome.usage.outputTokens + extra.outputTokens };
         outcome.costUsd += extra.costUsd;
@@ -402,6 +466,16 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       }
       finishRun(db, run.id, outcome);
       log(`run ${run.id} finished: ${outcome.status}`);
+      if (outcome.status === "paused") tryFailover(run);
+      else {
+        // Opt-in: failed checks → one automatic retry on a stronger model (within the user's limit).
+        try {
+          const r = maybeAutoEscalate(db, pathsFor(run), run.id);
+          if (r.runId) log(`run ${run.id}: automatic retry on a stronger model as ${r.runId}`);
+        } catch (err) {
+          log(`automatic retry for ${run.id} failed: ${(err as Error).message}`);
+        }
+      }
     } catch (err) {
       const emitFailed = (type: string, payload: Record<string, unknown>) => appendEvent(db, run.id, { type, payload });
       if (run.output_dir && run.review_before_save) holdSave(db, run, "The reply stopped with an error before its changes could be reviewed. Nothing was saved to your folder.", undefined, emitFailed);

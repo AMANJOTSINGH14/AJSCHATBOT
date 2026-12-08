@@ -13,7 +13,7 @@ It is not tied to one AI company. Use **ChatGPT (sign in with your plan)**, **Op
 <p align="center"><img src="docs/screenshots/17-comparison-result.png" alt="Gemini 3.5 Flash-Lite and GPT-6.2 Sol continuing the same feature task from the same checkpoint; both pass every check with different steps, tokens, time and cost" width="92%"></p>
 <p align="center"><sub>A real comparison: Gemini 3.5 Flash-Lite and GPT-6.2 Sol continue the same feature task from the same checkpoint, on identical files and with the same grader. Both pass every check; the difference is in how they got there (13 vs 4 steps, 27.5k vs 6.4k input tokens, $0.0111 vs plan allowance).</sub></p>
 
-**[Live demo](https://dinner-produce-sandlot.ngrok-free.dev/)** · **[Why AJS](#why-ajs)** · **[Feature tour](#feature-tour-with-screenshots)** · **[Quick start](#quick-start)** · **[Architecture](#architecture)** · **[Models and connections](#models-connections-and-spend)** · **[Share it with friends](#share-it-hosted-accounts-and-admin)** · **[Commands](#commands)**
+**[Live demo](https://dinner-produce-sandlot.ngrok-free.dev/)** · **[Why AJS](#why-ajs)** · **[Feature tour](#feature-tour-with-screenshots)** · **[Quick start](#quick-start)** · **[Architecture](#architecture)** · **[Models and connections](#models-connections-and-spend)** · **[Share it with friends](#share-it-hosted-accounts-and-admin)** · **[Commands](#commands)** · **[Changelog](#changelog)**
 
 > 📸 **All screenshots are in [`docs/screenshots/`](docs/screenshots/).** They were taken from a real session using real models (ChatGPT-plan `gpt-6.2-sol` and `gpt-6-luna`, Gemini `gemini-3.5-flash-lite`) and real Docker test runs, not mock-ups. Email addresses were replaced with `@example.com` placeholders.
 
@@ -278,7 +278,7 @@ To follow one turn through the code, start at the [run service](src/server/runSe
 | **Groq** | OpenAI-compatible | API key |
 | **Demo** | Scripted | Nothing: works offline at $0 |
 
-- **Auto routing** picks a model using your data-sharing permissions, tool support, context size and budget. It prefers models with enough comparable live benchmark results, and otherwise uses the configured defaults. The route preview explains the choice and lists excluded models.
+- **Auto routing** scores each message as light, standard or heavy and picks the cheapest capable model you have connected (free-tier and ChatGPT-plan models count as $0). Choose Economy, Balanced or Best quality in Settings → **Models & routing**. Each reply shows why its model was picked.
 - **One run, one pinned connection.** If a key runs out of quota or is removed, the run pauses so you can retry, reconnect, or explicitly switch models.
 - **Spend limits** per run and per comparison branch. Every call is checked against its worst case before it is sent. Catalog prices are estimates; the real charge depends on your connection.
 
@@ -317,6 +317,18 @@ OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organi
 | `npm run test:live` | Opt-in live provider calls using `.env` keys (may cost money) |
 | `npm run server` / `npm run worker` / `npm run sandbox:pull` | Run the services separately / pull the sandbox image |
 | `npm run dev:web` / `npm run build:web` | Vite dev UI / production UI build |
+
+## Changelog
+
+### 2026-12-07
+- **Smart Auto routing:** each message is scored light / standard / heavy and sent to the cheapest capable model; Economy, Balanced or Best quality preference.
+- **Reliability:** Auto chats fail over to a same-tier backup model on rate limits, outages or timeouts; one-click retry on a stronger model.
+- **Prompt caching:** Claude requests use cache markers; costs count cached tokens at the cached price.
+- **Visibility:** a routing badge on every reply; model cards and a routing log in Settings → Models & routing.
+
+### 2026-12-05
+- Hosted accounts with per-person admin limits, LLM review of file changes, portable chat context, image and PDF attachments.
+- Initial release.
 
 ## Current scope
 

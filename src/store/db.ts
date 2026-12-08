@@ -7,7 +7,7 @@ import type { RunEvent } from "../core/harness";
 
 export type Db = Database.Database;
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "step_limit", "time_limit", "budget_exceeded", "checks_failed"];
 
@@ -76,6 +76,8 @@ export interface RunRow {
    * folder waited for the user's decision (review failed / uncertain / not completed). Null = the normal automatic save.
    */
   save_state: string | null;
+  /** Milestone 15: input tokens served from the provider's prompt cache (sum over the turn's calls). */
+  cached_tokens: number;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -252,6 +254,43 @@ function migrate(db: Db): void {
       CHECK ((run_id IS NULL) != (queue_id IS NULL))
     )`);
     db.pragma("user_version = 16");
+  }).immediate();
+  // Milestone 15: routing outcome log, model health (circuit breaker), cached tokens per turn.
+  if (version < 17) db.transaction(() => {
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "cached_tokens")) db.exec(`ALTER TABLE runs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`);
+    db.exec(`CREATE TABLE IF NOT EXISTS route_outcomes (
+      run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+      chat_root TEXT,
+      mode TEXT NOT NULL,
+      basis TEXT NOT NULL,
+      tier TEXT,
+      score INTEGER,
+      work_type TEXT,
+      signals TEXT,
+      preference TEXT,
+      model_id TEXT NOT NULL,
+      tie_break TEXT,
+      sticky TEXT,
+      status TEXT,
+      verdict TEXT,
+      cost_usd REAL,
+      cached_tokens INTEGER,
+      escalated_to TEXT,
+      failover_to TEXT,
+      user_switched_next INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      finished_at TEXT
+    )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS model_health (
+      model_id TEXT PRIMARY KEY,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      open_until INTEGER,
+      last_error TEXT,
+      last_failure_at TEXT,
+      last_success_at TEXT
+    )`);
+    db.pragma("user_version = 17");
   }).immediate();
 }
 

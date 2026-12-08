@@ -17,6 +17,8 @@ import { decideApproval, getApproval, listApprovals, listPendingApprovals, reque
 import { loadMcpConfig } from "../mcp/toolset";
 import { comparisonDetail, previewComparison, startComparison } from "./compareService";
 import { enqueueRun, listFixtures, planRoute, resumeRunWithConnection, retryRun, switchRunModel } from "./runService";
+import { effectiveRoutingConfig, escalateRun, escalationOffer } from "./routeService";
+import { getRoutingPrefs, listHealth, routeLog, setRoutingPrefs } from "../store/routing";
 import { billingFor } from "../connections/billing";
 import { catalogWith, connectionForModel } from "../connections/catalog";
 import { OAuthFlows } from "../connections/oauth";
@@ -175,7 +177,7 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
       }),
       attachmentsEnabled: true,
       billingSettings: connections.billingSettings(),
-      routing: { defaultModel: routing.defaultModel, defaultAllowedProviders: routing.defaultAllowedProviders },
+      routing: { defaultModel: routing.defaultModel, defaultAllowedProviders: routing.defaultAllowedProviders, tiered: routing.tiered, preference: effectiveRoutingConfig(db).preference },
       defaults: DEFAULT_SETTINGS,
       approvedCommands: APPROVED_COMMANDS.map((c) => c.join(" ")),
       mcp: loadMcpConfig().map((s) => ({ name: s.name, description: s.description, allowedTools: s.allowedTools })),
@@ -228,6 +230,51 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     try {
       retryRun(db, req.params.id, paths);
       res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // ---- Milestone 15: Auto routing settings, outcome log, "Retry with a stronger model" ----
+  app.get("/api/settings/routing", (_req, res) => {
+    const cfg = effectiveRoutingConfig(db);
+    res.json({
+      prefs: getRoutingPrefs(db),
+      effective: {
+        preference: cfg.preference,
+        tieBreaker: cfg.tieBreaker.enabled,
+        failover: cfg.failover.enabled,
+        autoRetryOnce: cfg.escalation.autoRetryOnce,
+        maxExtraUsd: cfg.escalation.maxExtraUsd,
+      },
+      details: {
+        tieBreakerModels: cfg.tieBreaker.models,
+        stepDownAfterIdleMs: cfg.stickiness.stepDownAfterIdleMs,
+        callTimeoutMs: cfg.failover.callTimeoutMs,
+        reasoningCallTimeoutMs: cfg.failover.reasoningCallTimeoutMs,
+        breaker: cfg.failover.breaker,
+        maxFailoversPerRun: cfg.failover.maxPerRun,
+        thresholds: cfg.difficulty.thresholds,
+      },
+    });
+  });
+  app.post("/api/settings/routing", (req, res) => {
+    try {
+      res.json({ prefs: setRoutingPrefs(db, req.body ?? {}) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+  app.get("/api/routing/log", (_req, res) => {
+    res.json({ ...routeLog(db), health: listHealth(db) });
+  });
+  app.get("/api/runs/:id/escalation", (req, res) => {
+    res.json(escalationOffer(db, paths, req.params.id));
+  });
+  app.post("/api/runs/:id/escalate", (req, res) => {
+    try {
+      if (req.body?.approved !== true) throw new Error("Retrying on a stronger model needs your explicit approval (approved: true).");
+      res.json(escalateRun(db, paths, req.params.id, { auto: false }));
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

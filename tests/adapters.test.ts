@@ -50,7 +50,12 @@ describe("Anthropic Messages API adapter (contract-tested)", () => {
     expect(req.url).toBe("https://api.anthropic.com/v1/messages");
     expect(req.body.model).toBe("claude-opus-5-5");
     expect(req.body.max_tokens).toBe(16000);
-    expect(req.body.system).toBe("SYS");
+    // Milestone 15: prompt-cache breakpoints on the system prompt, the last tool and the final user block.
+    expect(req.body.system).toEqual([{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }]);
+    expect(req.body.tools.at(-1).cache_control).toEqual({ type: "ephemeral" });
+    expect(req.body.tools.filter((t: any) => t.cache_control)).toHaveLength(1);
+    expect(req.body.messages.at(-1).content.at(-1)).toMatchObject({ type: "tool_result", tool_use_id: "call_2", cache_control: { type: "ephemeral" } });
+    expect(JSON.stringify(req.body.messages.slice(0, -1))).not.toContain("cache_control"); // earlier turns unmarked
     expect(req.body.output_config).toEqual({ effort: "high" });
     expect(req.body.fallbacks).toBeUndefined(); // never silently switch models
     expect(req.body.tool_choice).toBeUndefined(); // forced tool_choice 400s on current models
@@ -65,6 +70,8 @@ describe("Anthropic Messages API adapter (contract-tested)", () => {
     ]);
     expect(req.body.messages[2].content).toEqual([{ type: "tool_result", tool_use_id: "call_1", content: "content of a.js", is_error: false }]);
     expect(req.body.messages[4].content[0]).toMatchObject({ tool_use_id: "call_2", is_error: true });
+    const { cache_control: _c, ...lastTool } = req.body.tools[req.body.tools.length - 1];
+    expect(lastTool.name).toBe(TOOL_SPECS[TOOL_SPECS.length - 1].name);
     expect(req.body.tools[0]).toEqual({
       name: "list_files",
       description: TOOL_SPECS[0].description,

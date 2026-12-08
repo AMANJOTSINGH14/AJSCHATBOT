@@ -20,11 +20,12 @@ export async function encodeAttachment(file: DraftAttachment | null) {
   return { name: file.name, mimeType: file.type, data };
 }
 
-export function AttachmentPicker({ file, provider, sending, onChange, onError }: {
-  file: DraftAttachment | null; provider?: string; sending: boolean; onChange: (file: File | null) => void; onError: (message: string) => void;
+export function AttachmentPicker({ file, provider, anyModel, sending, onChange, onError }: {
+  /** anyModel: Auto will pick a model that accepts the file. */
+  file: DraftAttachment | null; provider?: string; anyModel?: boolean; sending: boolean; onChange: (file: File | null) => void; onError: (message: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
-  const supported = supportsAttachments(provider);
+  const supported = anyModel || supportsAttachments(provider);
   return <>
     <input ref={input} type="file" hidden accept={attachmentTypes.join(",")} aria-label="Choose an image or PDF" onChange={e => {
       const selected = e.target.files?.[0];

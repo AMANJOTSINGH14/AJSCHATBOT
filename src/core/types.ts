@@ -133,8 +133,32 @@ export class ProviderError extends Error {
 export interface Pricing {
   inputPerMTok: number;
   outputPerMTok: number;
+  /** Input tokens served from the provider's prompt cache (Milestone 15). Absent: billed as normal input. */
+  cacheReadPerMTok?: number;
+  /** Input tokens written to the cache (Claude only charges extra for this). Absent: billed as normal input. */
+  cacheWritePerMTok?: number;
 }
 
+/**
+ * Estimated cost of one call. Cached input is priced at the model's cache rates:
+ * Claude reports cache reads/writes inside `inputTokens`; OpenAI/Gemini/Groq report
+ * `cachedTokens` as a subset of `inputTokens`. Without cache rates this is the plain
+ * input + output price (the provider's bill is the source of truth either way).
+ */
 export function estimateCostUsd(usage: TokenUsage, pricing: Pricing): number {
-  return (usage.inputTokens * pricing.inputPerMTok + usage.outputTokens * pricing.outputPerMTok) / 1_000_000;
+  const read = (usage.cacheReadTokens ?? 0) + (usage.cachedTokens ?? 0);
+  const write = usage.cacheWriteTokens ?? 0;
+  const uncached = Math.max(0, usage.inputTokens - read - write);
+  return (
+    uncached * pricing.inputPerMTok +
+    read * (pricing.cacheReadPerMTok ?? pricing.inputPerMTok) +
+    write * (pricing.cacheWritePerMTok ?? pricing.inputPerMTok) +
+    usage.outputTokens * pricing.outputPerMTok
+  ) / 1_000_000;
+}
+
+/** Share of a call's input that came from the cache (0–1), or null when the provider reported nothing. */
+export function cacheHitRatio(usage: Pick<TokenUsage, "inputTokens" | "cacheReadTokens" | "cachedTokens">): number | null {
+  if (!usage.inputTokens) return null;
+  return ((usage.cacheReadTokens ?? 0) + (usage.cachedTokens ?? 0)) / usage.inputTokens;
 }

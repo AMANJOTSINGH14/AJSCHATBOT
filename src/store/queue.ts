@@ -2,6 +2,7 @@ import type { RunOutcome } from "../core/harness";
 import type { MutationIntent, RunJournal, RunState, ToolRecord } from "../core/journal";
 import type { ToolCall, ToolResult } from "../core/types";
 import { appendEvent, TERMINAL_STATUSES, type Db, type RunRow } from "./db";
+import { cachedTokensOf, updateRouteOutcome } from "./routing";
 
 // The SQLite-backed job queue, approval queue, and durable run journal.
 
@@ -140,6 +141,19 @@ export function finishRun(
     // A paused run is not finished: it waits for retry or an approved model switch.
     finished_at: paused ? null : new Date().toISOString(),
   });
+  // Milestone 15: cached input tokens of the turn, and the routing outcome log.
+  const cached = cachedTokensOf(db, runId);
+  db.prepare(`UPDATE runs SET cached_tokens=? WHERE id=?`).run(cached, runId);
+  if (!paused) {
+    const row = db.prepare(`SELECT orchestration FROM runs WHERE id=?`).get(runId) as { orchestration: string | null } | undefined;
+    let verdict: string | null = null;
+    try {
+      verdict = row?.orchestration ? (JSON.parse(row.orchestration).verdict ?? null) : null;
+    } catch {
+      verdict = null;
+    }
+    updateRouteOutcome(db, runId, { status: outcome.status, verdict, cost_usd: outcome.costUsd, cached_tokens: cached, finished_at: new Date().toISOString() });
+  }
 }
 
 /** Re-queue a paused run on the SAME model (user clicked Retry). */
@@ -161,6 +175,27 @@ export function switchPausedRunModel(db: Db, runId: string, to: { modelId: strin
       appendEvent(db, runId, {
         type: "model_switch_approved",
         payload: { from, to: to.modelId, approvedBy: "user", note: "Explicitly approved by the user after the pinned model became unavailable." },
+      });
+    }
+    return res.changes === 1;
+  })();
+}
+
+/**
+ * Milestone 15: automatic same-tier failover of a paused Auto run (rate limit / overload / server
+ * error / timeout after the run's own retries). The run continues from its checkpoint on `to`.
+ * Only called by the worker after it checked the run's data-sharing policy, billing settings and
+ * the target's connection; recorded as its own event (never as a user approval).
+ */
+export function failoverPausedRun(db: Db, runId: string, to: { modelId: string; provider: string; route: string; connectionId?: string | null }, from: string, reason: string): boolean {
+  return db.transaction(() => {
+    const res = db
+      .prepare(`UPDATE runs SET status='queued', paused_reason=NULL, pause_kind=NULL, attempts=0, model_id=?, provider=?, route=?, connection_id=? WHERE id=? AND status='paused' AND pause_kind='retryable'`)
+      .run(to.modelId, to.provider, to.route, to.connectionId ?? null, runId);
+    if (res.changes === 1) {
+      appendEvent(db, runId, {
+        type: "model_failover",
+        payload: { from, to: to.modelId, reason, note: "Automatic same-tier failover (Auto). The run continues from its last checkpoint; the earlier work goes with it." },
       });
     }
     return res.changes === 1;

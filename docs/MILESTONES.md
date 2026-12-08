@@ -113,3 +113,9 @@ Milestone 13 completion (user request, 2026-12-05): simple email + password sign
 ### Milestone 14 — Image and PDF attachments
 
 Attach an image or PDF to a new message or follow-up, including queued messages. Deliver it to the selected compatible model through the existing account, billing and disclosure controls. Verify provider payloads, validation, private storage and the composer without using live credentials.
+
+### Milestone 15 — Cost-aware Auto routing
+
+Score each message locally (light / standard / heavy) and let Auto pick the cheapest eligible model of that tier for the user, with an Economy / Balanced / Best quality preference. Re-route every turn of an Auto chat, moving down a tier only after the prompt cache has likely expired. Add model cards, a per-turn routing badge, an outcome log, cached-token pricing and Claude prompt-cache markers. For Auto runs only: same-tier failover on retryable provider failures (call timeout, circuit breaker), one-click retry on a stronger model with optional capped automatic retry, and a single short small-model call when the rules find no signal at all.
+
+**Acceptance (mocks):** labelled difficulty examples; tier, preference, stickiness and $0-for-you choices; tie-breaker called only when unsure and skipped safely; failover continues from the checkpoint and never for a manual choice or quota pause; breaker and timeout; escalation offer and approval; automatic-retry cap; outcome log; Claude cache markers. Focused tests, `npm test`, `npm run e2e`; results in PROJECT_STATUS.md.

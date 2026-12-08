@@ -1,5 +1,8 @@
 {
-  "_readme": "Auto routing settings. Routing runs locally; it never sends the task to a provider to decide.",
+  "_readme": "Auto routing settings. Routing runs locally; it never sends the task to a provider to decide, except the optional tie-breaker (Milestone 15) for messages the local rules can't classify.",
+  "_milestone15": "Tiered Auto (Milestone 15): each message gets a local difficulty score (light / standard / heavy, see 'difficulty'); Auto then picks the cheapest eligible model of that tier for YOU (free-tier and ChatGPT-plan models count as $0; ties go to the higher list price). Tiers come from each model's card in config/models.json. 'preference', 'tieBreaker.enabled', 'failover.enabled' and 'escalation.*' are defaults; Settings → Models & routing overrides them per install. Set 'tiered' to false to get the earlier category/default routing.",
+  "tiered": true,
+  "preference": "balanced",
   "defaultModel": "claude-opus-5-5",
   "categoryDefaults": {},
   "fallbackOrder": [
@@ -21,5 +24,47 @@
     "gemini",
     "groq"
   ],
-  "scriptedFallbackModel": "mock-explore-v1"
+  "scriptedFallbackModel": "mock-explore-v1",
+  "benchmarkTolerance": 0.05,
+  "typicalOutputTokens": 1000,
+  "stickiness": {
+    "stepDownAfterIdleMs": 300000,
+    "_note": "A chat on Auto moves UP a tier at once, but only moves DOWN after this long without a message (by then the provider's prompt cache has usually expired, so switching costs no cache hits)."
+  },
+  "tieBreaker": {
+    "enabled": true,
+    "_note": "Only when the difficulty rules find NO content signal. One short call to the first eligible model below (the run's data-sharing policy and billing settings apply). Reply must be one word: light, standard or heavy. Until it answers, the run is provisionally on 'provisionalTier'.",
+    "models": [
+      "openai/gpt-oss-20b",
+      "gemini-3.5-flash-lite",
+      "claude-haiku-5-5",
+      "gpt-5.4-mini"
+    ],
+    "provisionalTier": "standard",
+    "maxInputChars": 2000,
+    "maxOutputTokens": 16
+  },
+  "failover": {
+    "enabled": true,
+    "_note": "Auto runs only. After the run's own retries fail with a rate limit (429), overload (529) or server error (5xx), or a call takes longer than the timeout, the run continues from its last checkpoint on the model card's 'failoverTo' (or the cheapest eligible model of the same tier). Never for quota, sign-in or refusal pauses; never to a provider the run's data-sharing policy or your billing settings exclude. The circuit breaker skips a model in Auto after 'failures' consecutive failed calls, for 'openMs'. Timeouts are for the WHOLE call (AJS does not stream most replies, so time-to-first-token can't be measured).",
+    "maxPerRun": 2,
+    "callTimeoutMs": 120000,
+    "reasoningCallTimeoutMs": 300000,
+    "breaker": {
+      "failures": 3,
+      "openMs": 60000
+    }
+  },
+  "escalation": {
+    "autoRetryOnce": false,
+    "maxExtraUsd": 0.5,
+    "_note": "After failed checks, a refusal or the output limit, the turn offers 'Retry with a stronger model' (one click). autoRetryOnce (off by default) does it automatically once, for failed checks only, if the stronger model's worst-case first call fits maxExtraUsd."
+  },
+  "difficulty": {
+    "_note": "Points per signal; total >= thresholds.heavy → heavy, >= thresholds.standard → standard, else light. Word lists match whole words/phrases, case-insensitive. 'heavyIntent'/'lightIntent' phrases override the score. Missing keys use the built-in defaults (DEFAULT_DIFFICULTY in src/core/difficulty.ts).",
+    "thresholds": {
+      "standard": 2,
+      "heavy": 6
+    }
+  }
 }
