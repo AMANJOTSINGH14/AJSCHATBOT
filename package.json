@@ -15,13 +15,15 @@
     "build:web": "vite build",
     "dev:web": "vite",
     "sandbox:pull": "docker pull node:20-alpine",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p vscode-extension/tsconfig.json",
     "test": "vitest run",
     "check": "npm run typecheck && npm test",
     "test:live": "vitest run tests/live.test.ts --mode live",
     "eval": "tsx src/cli/eval.ts",
     "e2e": "npm run build:web && tsx src/cli/e2e.ts",
-    "hosted:local": "npm run build:web && tsx src/hosted/index.ts --local"
+    "hosted:local": "npm run build:web && tsx src/hosted/index.ts --local",
+    "ext:build": "node vscode-extension/build.mjs",
+    "ext:test": "tsx vscode-extension/test/runTest.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.17.0",
@@ -39,7 +41,10 @@
     "@types/node": "18.19.130",
     "@types/react": "18.3.27",
     "@types/react-dom": "18.3.7",
+    "@types/vscode": "1.90.0",
     "@vitejs/plugin-react": "4.7.0",
+    "@vscode/test-electron": "3.1.0",
+    "esbuild": "0.28.2",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
     "vite": "5.4.21",

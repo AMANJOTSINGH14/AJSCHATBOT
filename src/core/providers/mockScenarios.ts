@@ -396,3 +396,48 @@ export function docsScenario(ctx: MockContext): MockStep {
   }
   return { text: "Wrote DOCS_NOTES.md from the reference docs." };
 }
+
+/**
+ * Milestone 17 (VS Code): edits the project files named in the message, creates files after
+ * "create" (e.g. "create notes.txt"), a binary file when the message says "binary", and runs
+ * `npm test` when it says "test". Deterministic, so the extension's Apply rules can be tested.
+ * The slow variant waits between steps so a test (or you) can edit the same file meanwhile.
+ */
+export function editorScenario(ctx: MockContext): MockStep {
+  if (!ctx.toolCalls.length) return { text: "Listing the project files.", toolCalls: [{ name: "list_files", args: { path: "." } }] };
+  const message = ctx.task.includes("Current user message:\n") ? ctx.task.slice(ctx.task.lastIndexOf("Current user message:\n") + 22) : ctx.task;
+  const files = lines(ctx.toolResults.find((r) => r.name === "list_files")?.output).filter((f) => !f.endsWith("(symlink)") && f !== "(empty directory)");
+  const escape = (f: string) => f.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
+  const named = (f: string) => new RegExp("(^|[\\s,;:'\"`(])" + escape(f) + "($|[\\s,;:'\"`).!?])").test(message);
+  const edits = files.filter(named);
+  const creates = [...message.matchAll(/\bcreate\s+([\w./-]+\.\w+)/gi)].map((m) => m[1]).filter((f) => !files.includes(f));
+  type Step = { text: string; call: { name: string; args: Record<string, unknown> } };
+  const plan: Step[] = [];
+  for (const f of edits) {
+    plan.push({ text: `Reading ${f}.`, call: { name: "read_file", args: { path: f } } });
+    plan.push({ text: `Editing ${f}.`, call: { name: "edit_file", args: { path: f, old_text: "", new_text: "" } } });
+  }
+  for (const f of creates) plan.push({ text: `Creating ${f}.`, call: { name: "write_file", args: { path: f, content: `created by mock-editor-v1 for: ${message.trim().slice(0, 80)}\n` } } });
+  if (/\bbinary\b/i.test(message)) plan.push({ text: "Creating a binary file.", call: { name: "write_file", args: { path: "data.bin", content: "BIN\u0000\u0001\u0002" } } });
+  if (/\btests?\b/i.test(message) && files.includes("package.json")) plan.push({ text: "Running the tests.", call: { name: "run_command", args: { command: "npm test" } } });
+  // "run app.js" → `node app.js`: not on the safe list, so it waits for your approval.
+  for (const m of message.matchAll(/\brun\s+([\w./-]+\.js)\b/gi)) if (files.includes(m[1])) plan.push({ text: `Running ${m[1]}.`, call: { name: "run_command", args: { command: `node ${m[1]}` } } });
+  const done = ctx.toolCalls.length - 1; // steps of the plan already done (after list_files)
+  const next = plan[done];
+  if (!next) {
+    // Report only what really changed (a write the harness refused is not a change).
+    const changed = ctx.toolCalls.filter((c) => ["write_file", "edit_file"].includes(c.name) && ctx.toolResults.find((r) => r.callId === c.id)?.ok).map((c) => String(c.args.path));
+    const failed = ctx.toolCalls.filter((c) => ["write_file", "edit_file"].includes(c.name) && !ctx.toolResults.find((r) => r.callId === c.id)?.ok).map((c) => String(c.args.path));
+    return { text: (changed.length ? `Done: changed ${changed.join(", ")}.` : "I changed nothing (no file from your message exists in the project).") + (failed.length ? ` Could not change: ${failed.join(", ")}.` : "") };
+  }
+  if (next.call.name === "edit_file" && next.call.args.old_text === "") {
+    // The edit: the file as read, plus one marker line (keeps the file's own line endings).
+    const read = ctx.lastToolResult;
+    const original = read?.ok ? read.output : "";
+    const eol = original.includes("\r\n") ? "\r\n" : "\n";
+    const body = original.length && !original.endsWith("\n") ? original + eol : original;
+    if (!original) return { text: `${next.call.args.path} is empty; skipping it.`, toolCalls: [{ name: "list_files", args: { path: "." } }] };
+    return { text: next.text, toolCalls: [{ name: "edit_file", args: { path: next.call.args.path, old_text: original, new_text: `${body}// edited by mock-editor-v1${eol}` } }] };
+  }
+  return { text: next.text, toolCalls: [next.call] };
+}

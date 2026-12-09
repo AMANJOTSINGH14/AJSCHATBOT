@@ -100,16 +100,15 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
     const result = enqueueRun(db, paths, {
       // `source` is ignored for follow-ups: the continuation below (the previous turn's workspace) is used.
       task, rules, source: { kind: "chat" }, modelId: chosen,
-      settings: JSON.parse(previous.settings), dataPolicy: policy as never,
+      settings: JSON.parse(previous.settings), commands: editorCommandsOf(previous), autoApprove: editorAutoApproveOf(previous), dataPolicy: policy as never,
       // Per message only: never inherited from the previous turn.
       reviewBeforeSave, attachment,
     }, {
       // Empty-folder projects: nothing is copied now; when the turn starts the worker snapshots the
       // save folder as it is THEN (the user's own edits included, also edits made while queued).
       // Every other chat continues from the previous turn's workspace.
-      source: previous.output_dir
-        ? { kind: previous.source_kind, dir: null, label: previous.source_label, note: "Starts from a fresh snapshot of the save folder when this turn begins.", outputDir: previous.output_dir }
-        : { kind: previous.source_kind, dir: previous.workspace, label: previous.source_label, note: "Continued from the previous chat workspace." },
+      // Editor chats (Milestone 17): the worker snapshots the live folder's saved files when the turn begins.
+      source: continuationSource(previous),
       // A different model uses its own provider's default connection; the same model keeps the chat's connection.
       connectionId: switching ? undefined : (previous.connection_id ?? undefined), message,
       chatHistory: true,
@@ -132,6 +131,9 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
 
 /** Where the next turn starts: a fresh snapshot of the save folder (Empty-folder projects) or the previous turn's workspace. */
 function continuationSource(previous: RunRow) {
+  if (previous.editor_folder) {
+    return { kind: previous.source_kind, dir: previous.editor_folder, label: previous.source_label, note: "VS Code folder: starts from a fresh snapshot of your saved files when this turn begins.", editorFolder: previous.editor_folder };
+  }
   return previous.output_dir
     ? { kind: previous.source_kind, dir: null, label: previous.source_label, note: "Starts from a fresh snapshot of the save folder when this turn begins.", outputDir: previous.output_dir }
     : { kind: previous.source_kind, dir: previous.workspace, label: previous.source_label, note: "Continued from the previous chat workspace." };
@@ -149,7 +151,7 @@ function autoFollowUp(db: Db, paths: AppPaths, previous: RunRow, previousRoute: 
   const idleMs = Math.max(0, Date.now() - Date.parse(previous.finished_at ?? previous.created_at));
   const result = enqueueRun(db, paths, {
     task, rules, source: { kind: "chat" }, modelId: "auto",
-    settings: JSON.parse(previous.settings), dataPolicy: JSON.parse(previous.data_policy ?? '{"allowedProviders":[]}'),
+    settings: JSON.parse(previous.settings), commands: editorCommandsOf(previous), autoApprove: editorAutoApproveOf(previous), dataPolicy: JSON.parse(previous.data_policy ?? '{"allowedProviders":[]}'),
     reviewBeforeSave, attachment,
   }, {
     source: continuationSource(previous),
@@ -356,4 +358,15 @@ export function deleteChat(db: Db, paths: AppPaths, anyTurnId: string): { delete
     }
   }
   return { deleted: ids, filesLeft };
+}
+
+/** VS Code chats keep where their commands run from turn to turn (stored by the server, never from a request). */
+function editorAutoApproveOf(previous: RunRow): boolean {
+  return Boolean(previous.editor_folder) && (JSON.parse(previous.settings) as { autoApprove?: boolean }).autoApprove === true;
+}
+
+function editorCommandsOf(previous: RunRow): "computer" | "docker" | undefined {
+  if (!previous.editor_folder) return undefined;
+  const c = (JSON.parse(previous.settings) as { commands?: string }).commands;
+  return c === "computer" || c === "docker" ? c : undefined;
 }

@@ -107,6 +107,8 @@ export interface TaskOptions {
   pricing: Pricing;
   settings: RunSettings;
   sandbox: Sandbox;
+  /** Where the automatic checks run (default: `sandbox`). Always the locked Docker sandbox when the agent's commands run on this computer. */
+  checkSandbox?: Sandbox;
   runDir: string;
   baseline: string;
   workspace: string;
@@ -126,6 +128,8 @@ export interface TaskOptions {
   onCheckpoint?: (state: RunState) => void;
   /** Run the checks even if nothing changed (comparison branches all face the same grader). */
   alwaysVerify?: boolean;
+  /** Milestone 17: called right after each round of checks ran on the workspace (to fingerprint what was tested). */
+  onChecksRun?: (label: string, checks: CheckResult[]) => void;
   /** Read-only MCP tools, when the run enabled them. */
   mcp?: McpTools;
   /** "Just chat": one conversational agent, no project, no tools, nothing to verify. */
@@ -162,8 +166,13 @@ class StopTask extends Error {
 // Strategy
 // ---------------------------------------------------------------------------
 
-export function chooseStrategy(task: string, workspace: string, requested: RunSettings["orchestration"], teamCapable: boolean): { strategy: Strategy; reason: string } {
+export function chooseStrategy(task: string, workspace: string, requested: RunSettings["orchestration"], teamCapable: boolean, shell = false): { strategy: Strategy; reason: string } {
   if (requested === "direct") return { strategy: "direct", reason: "You chose the direct path (one agent)." };
+  if (shell && requested !== "team") {
+    // Commands run on the user's computer / in the reply's container and each one is approved:
+    // two agents working in parallel would ask twice for the same commands and installs.
+    return { strategy: "direct", reason: "Commands run in your shell and you approve each one, so one agent does the work (like a terminal session)." };
+  }
   if (!teamCapable) {
     return { strategy: "direct", reason: "The selected scripted mock can only play a single agent, so the direct path is used." };
   }
@@ -355,7 +364,7 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
   if (!state) {
     const choice = opts.chatOnly
       ? { strategy: "direct" as const, reason: "Just chat: a conversation without a project or tools." }
-      : chooseStrategy(opts.task, opts.workspace, settings.orchestration, opts.teamCapable);
+      : chooseStrategy(opts.task, opts.workspace, settings.orchestration, opts.teamCapable, Boolean(opts.sandbox?.runShell));
     state = { ...choice, phase: choice.strategy === "direct" ? "direct" : "plan", modelId: opts.provider.modelId, roles: {}, testSetup };
     opts.state.save(state);
     emit("strategy_decided", { strategy: state.strategy, reason: state.reason });
@@ -436,7 +445,7 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
       baseline: opts.baseline,
       workspace: opts.workspace,
       scratchDir: path.join(opts.runDir, "verify"),
-      sandbox: opts.sandbox,
+      sandbox: opts.checkSandbox ?? opts.sandbox,
       timeoutMs: settings.commandTimeoutMs,
       signal: opts.signal,
       readOnlyPaths: readOnlyMounts(ledger, opts.workspace),
@@ -453,6 +462,8 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
       });
     }
     for (const c of checks) emit("check_result", { ...c, output: c.output?.slice(-1500), round: label });
+    // Milestone 17: record exactly which files these checks ran on (before anything else can change them).
+    opts.onChecksRun?.(label, checks);
     return checks;
   };
 

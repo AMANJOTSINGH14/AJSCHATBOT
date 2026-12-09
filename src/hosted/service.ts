@@ -174,7 +174,8 @@ export function hostedService(opts: HostedOptions) {
   function admin(id: string) {
     adminSpace ??= {
       api: createApp(operatorDb, operatorPaths, opts.sandbox ?? chatSandbox),
-      worker: startWorker({ db: operatorDb, sandbox: opts.sandbox ?? chatSandbox, dataDir: operatorDir, wrapProvider: (model, provider) => meter(id, model, provider) }),
+      // editorRuns: false: the operator database is the local data folder, whose VS Code chats need the local worker.
+      worker: startWorker({ db: operatorDb, sandbox: opts.sandbox ?? chatSandbox, dataDir: operatorDir, editorRuns: false, wrapProvider: (model, provider) => meter(id, model, provider) }),
     };
     return adminSpace;
   }
@@ -187,7 +188,7 @@ export function hostedService(opts: HostedOptions) {
     const sandbox = opts.sandbox ?? chatSandbox;
     const memoryDisabled = opts.memory === false ? "Memory is turned off on this service by the admin." : undefined;
     const api = createApp(db, paths, sandbox, undefined, { memoryDisabled });
-    const worker = startWorker({ db, sandbox, dataDir: paths.dataDir, concurrency: opts.limits.parallel,
+    const worker = startWorker({ db, sandbox, dataDir: paths.dataDir, editorRuns: false, concurrency: opts.limits.parallel,
       wrapProvider: (model, provider) => meter(id, model, provider),
       // The memory extractor may only use models the admin gave this person (its cost counts against their allowance).
       memoryDisabled, memoryModelFilter: (modelId) => personLimits(id).models.has(modelId) });

@@ -5,7 +5,6 @@
 It is not tied to one AI company. Use **ChatGPT (sign in with your plan)**, **OpenAI, Anthropic Claude, Google Gemini or Groq API keys**, or the free built-in demo models. You can switch models in the middle of a chat, and you can **replay any step with two different models side by side** to see which one really does the job better.
 
 > **Live demo:** [dinner-produce-sandlot.ngrok-free.dev](https://dinner-produce-sandlot.ngrok-free.dev/)
->Next Update Available by 12/12/2026
 > Create an account with any email and password to try it. On your first visit, ngrok shows a short notice page; select **Visit Site** to continue.
 
 > The demo is served from a personal machine and may occasionally be offline. If it is unavailable, please email [singhamanjot014@gmail.com](mailto:singhamanjot014@gmail.com) and I will bring it back online.
@@ -184,6 +183,10 @@ The bundled batch shown uses scripted demo models ($0). Paid benchmark runs need
 
 ---
 
+### 13. In progress: Runback in VS Code
+
+A VS Code extension for multi-model coding chat in your editor. More details soon.
+
 ## Share it: hosted accounts and admin
 
 Run AJS once and let friends or teammates use it from their browser:
@@ -321,8 +324,9 @@ OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organi
 | `npm run demo` | Build the UI and start the server + worker on port 5317 |
 | `npm run hosted:local` / `npm run hosted` | Hosted preview on port 5319 / hosted service behind HTTPS |
 | `npm test` | Vitest suite: worker recovery, comparisons, rules, attachments, change review, portable context, hosted accounts and isolation, browser folder sync, Docker-backed checks |
-| `npm run typecheck` / `npm run check` | Type check / type check + all tests |
+| `npm run typecheck` / `npm run check` | Type check (app + VS Code extension) / type check + all tests |
 | `npm run e2e` | Ten checks against the real launcher, including killing and restarting the worker, protected paths after a context reset, and both comparison modes ($0) |
+| `npm run ext:build` / `npm run ext:test` | Build the VS Code extension / run it in a real VS Code against a real server + worker (14 tests, $0; downloads VS Code into `.vscode-test/`) |
 | `npm run eval` | Key-free benchmark; writes a report under `.data/evals/` |
 | `npm run test:live` | Opt-in live provider calls using `.env` keys (may cost money) |
 | `npm run server` / `npm run worker` / `npm run sandbox:pull` | Run the services separately / pull the sandbox image |
@@ -331,6 +335,7 @@ OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organi
 ## Changelog
 
 ### 2026-12-08
+- **In progress:** Runback in VS Code.
 - **Memory across chats:** preferences and project decisions, editable in Settings → Memory, with Undo under each reply and Incognito chats.
 - **Past-chat search:** local full-text search finds earlier chats, and replaced notes answer "where did I use to live?"-style questions.
 - **Low cost:** memory is fixed per chat (prompt caching keeps working); learning uses one small-model call, only when a message is about you.

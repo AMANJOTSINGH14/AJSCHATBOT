@@ -12,9 +12,14 @@ import { ProviderError } from "../core/types";
 import { DEFAULT_SETTINGS, type RunSettings } from "../core/policy";
 import type { ToolCall } from "../core/types";
 import type { Sandbox } from "../sandbox/docker";
+import { DockerSessionSandbox } from "../sandbox/dockerSession";
+import { HostSandbox } from "../sandbox/host";
 import path from "node:path";
 import { describeBoundary, manifestHash, snapshotWorkspace } from "../core/checkpoints";
 import { SaveFolderError, saveTurnToOutputDir, snapshotSaveFolder } from "../core/outputDir";
+import { fingerprint, takeTurnSnapshot } from "../core/editorSnapshot";
+import { runProjectChecks, verdictOf, type CheckResult } from "../core/verify";
+import { discardsOf, latestAgentTurn, previousTurn, saveTested } from "../store/editor";
 import { appPaths } from "../config";
 import { dispatchQueuedMessages } from "../server/chat";
 import { buildQueuedSnapshot, chatState, claimQueuedSnapshot, refreshPendingContext, type SnapshotRow } from "../server/contextService";
@@ -37,6 +42,7 @@ import { attemptFailover, maybeAutoEscalate, resolveTieBreak, tieBreakUsageOf } 
 import { learnFromTurn, prepareTurnMemory, type PreparedMemory } from "../server/memoryService";
 import {
   claimNextRun,
+  decideApproval,
   failRun,
   finishRun,
   getApproval,
@@ -60,6 +66,8 @@ import {
 export interface WorkerOptions {
   db: Db;
   sandbox: Sandbox;
+  /** Take VS Code chats' runs (default true). The hosted service says false: they belong to the local worker. */
+  editorRuns?: boolean;
   pollMs?: number;
   concurrency?: number;
   workerId?: string;
@@ -287,11 +295,14 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
 
   const executeRun = async (run: RunRow, controller: AbortController) => {
     const emit = (type: string, payload: Record<string, unknown>) => appendEvent(db, run.id, { type, payload });
+    let commandRunner: Sandbox = sandbox;
     try {
       if (run.attempts > maxAttempts) {
         failRun(db, run.id, `Run was interrupted ${run.attempts - 1} times; giving up to avoid a crash loop.`);
         return;
       }
+      // Milestone 17: "Re-run checks on my files": no model at all, only the project's checks.
+      if (run.check_only) return await executeCheckOnly(run, controller, emit);
       // Milestone 15: Auto couldn't classify this message locally → a small model judges it now,
       // before anything else is sent; the run may move to another model (it hasn't started yet).
       try {
@@ -308,7 +319,10 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         return;
       }
       const { model, settings, provider } = setup;
-      const sb = await sandbox.status();
+      // Where the agent's commands run (VS Code chats can choose): the locked per-command sandbox,
+      // this computer, or one Docker container for the reply. Automatic checks always use `sandbox`.
+      commandRunner = runnerFor(run.id, settings);
+      const sb = await commandRunner.status();
       emit("worker_claimed", { workerId: id, attempt: run.attempts, sandbox: { available: sb.available, detail: sb.detail } });
       if (!sb.available) {
         emit("sandbox_unavailable", {
@@ -337,6 +351,16 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
             return;
           }
         }
+      }
+
+      // Milestone 17: VS Code chats start every turn from a frozen snapshot of the folder's SAVED files
+      // (your edits since the last turn included); the agent's unapplied changes from its previous turn
+      // are carried forward only for files you didn't touch. Taken once per turn: a resumed turn keeps it.
+      if (run.editor_folder && !run.editor_snapshot) {
+        const started = db.prepare(`SELECT 1 FROM run_state WHERE run_id=? UNION SELECT 1 FROM agent_state WHERE run_id=? LIMIT 1`).get(run.id, run.id);
+        if (started) {
+          db.prepare(`UPDATE runs SET editor_snapshot=? WHERE id=?`).run(JSON.stringify({ skipped: "turn already started" }), run.id);
+        } else if (!takeEditorSnapshot(run, emit)) return;
       }
 
       const pricing = setup.pricing;
@@ -402,7 +426,8 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         settings: prior.usage.costUsd > 0 ? { ...settings, maxCostUsd: Math.max(0, settings.maxCostUsd - prior.usage.costUsd) } : settings,
         history: prior.history,
         attachment,
-        sandbox,
+        sandbox: commandRunner,
+        checkSandbox: sandbox,
         runDir: run.run_dir,
         baseline: run.baseline,
         workspace: run.workspace,
@@ -421,7 +446,9 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         chatOnly: run.source_kind === "chat",
         constraints: run.constraints ? JSON.parse(run.constraints) : [],
         contextLimits: { contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens },
-        onCheckpoint: (state) => saveCheckpoint(db, run, state, emit),
+        // Editor chats skip per-step checkpoints (each re-reads the whole copy); Compare comes to the editor in M19.
+        onCheckpoint: run.editor_folder ? undefined : (state) => saveCheckpoint(db, run, state, emit),
+        onChecksRun: run.editor_folder ? (label, checks) => recordTested(run, label, "agent", checks, emit) : undefined,
         alwaysVerify: Boolean(run.comparison_id),
         mcp,
         memory: memory?.blocks,
@@ -509,7 +536,107 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       else if (run.output_dir) saveToOutputDir(db, run, "failed", emitFailed);
       failRun(db, run.id, `Worker error: ${(err as Error).message}`);
       log(`run ${run.id} crashed: ${(err as Error).stack}`);
+    } finally {
+      if (commandRunner !== sandbox) await commandRunner.dispose?.().catch(() => undefined);
     }
+  };
+
+  const hostSandbox = new HostSandbox();
+  const runnerFor = (runId: string, settings: RunSettings): Sandbox =>
+    settings.commands === "computer" ? new HostSandbox() : settings.commands === "docker" ? new DockerSessionSandbox(runId) : sandbox; // one per reply: its background programs stop with it
+
+  /** Milestone 17: the turn's frozen snapshot of the live folder. False = the run was paused (folder unusable). */
+  const takeEditorSnapshot = (run: RunRow, emit: (type: string, payload: Record<string, unknown>) => void, carry = true): boolean => {
+    const folder = run.editor_folder!;
+    const exclude = [pathsFor(run).dataDir];
+    emit("editor_snapshot_started", { folder, note: "Copying your saved files for this turn." });
+    try {
+      const prevAgent = carry ? (() => {
+        const prev = previousTurn(db, run.id);
+        return prev ? latestAgentTurn(db, prev.id) : null;
+      })() : null;
+      const result = takeTurnSnapshot({
+        folder,
+        baseline: run.baseline,
+        workspace: run.workspace,
+        previous: prevAgent ? { runId: prevAgent.id, baseline: prevAgent.baseline, workspace: prevAgent.workspace } : undefined,
+        discarded: prevAgent ? discardsOf(db, prevAgent.id) : undefined,
+        exclude,
+      });
+      db.prepare(`UPDATE runs SET editor_snapshot=? WHERE id=?`).run(JSON.stringify(result), run.id);
+      emit("editor_snapshot", {
+        ...result,
+        note: `This turn starts from your saved files (${result.files} file${result.files === 1 ? "" : "s"}, ${(result.ms / 1000).toFixed(1)} s).` +
+          (result.carried.length ? ` Continued the agent's unapplied changes to ${result.carried.join(", ")}.` : "") +
+          (result.dropped.length ? ` Not continued (you changed them): ${result.dropped.map((d) => d.path).join(", ")}.` : ""),
+      });
+      return true;
+    } catch (err) {
+      const reason = `Couldn't snapshot the folder ${folder}: ${(err as Error).message}. Fix the folder, then press Retry.`;
+      emit("editor_snapshot_failed", { folder, error: (err as Error).message });
+      db.prepare(`UPDATE runs SET status='paused', paused_reason=?, pause_kind='editor_folder', worker_id=NULL, worker_pid=NULL WHERE id=?`).run(reason, run.id);
+      log(`run ${run.id} paused: editor folder unusable`);
+      return false;
+    }
+  };
+
+  /** Milestone 17: fingerprint exactly the files the checks just ran on. */
+  const recordTested = (run: RunRow, label: string, kind: "agent" | "yours", checks: CheckResult[], emit: (type: string, payload: Record<string, unknown>) => void) => {
+    // "Tested" means a check command actually ran (passed or failed). File comparisons alone, or
+    // commands that couldn't run (no Docker), are not tests: the turn stays "not tested".
+    const executed = checks.filter((c) => c.command && ["passed", "failed", "preexisting_failure"].includes(c.status));
+    if (!executed.length) {
+      db.prepare(`UPDATE runs SET tested=NULL WHERE id=?`).run(run.id);
+      emit("not_tested", { label, reason: checks.length ? "No check command could run (see the checks above)." : "No checks found for this project." });
+      return;
+    }
+    try {
+      const snap = getRun(db, run.id)?.editor_snapshot;
+      const git = snap ? Boolean(JSON.parse(snap).git) : false;
+      const files = fingerprint(run.workspace, run.editor_folder!, git, { exclude: [pathsFor(run).dataDir] });
+      saveTested(db, run.id, {
+        at: new Date().toISOString(),
+        label,
+        kind,
+        verdict: verdictOf(checks),
+        checks: checks.map((c) => ({ label: c.label, status: c.status, command: c.command })),
+        files,
+      });
+      emit("tested_recorded", { label, kind, files: Object.keys(files).length, verdict: verdictOf(checks) });
+    } catch (err) {
+      emit("tested_record_failed", { error: (err as Error).message });
+    }
+  };
+
+  /** Milestone 17: "Re-run checks on my files": a snapshot of the saved files, the project's checks, nothing else ($0, no model). */
+  const executeCheckOnly = async (run: RunRow, controller: AbortController, emit: (type: string, payload: Record<string, unknown>) => void) => {
+    const sb = await sandbox.status();
+    emit("worker_claimed", { workerId: id, attempt: run.attempts, sandbox: { available: sb.available, detail: sb.detail } });
+    if (!takeEditorSnapshot(run, emit, false)) return;
+    const settings: RunSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(run.settings) };
+    emit("verification_started", { label: "your saved files" });
+    // You asked for this check run yourself, so with "this computer" it runs on this computer.
+    const checks = await runProjectChecks({ dir: run.workspace, sandbox: settings.commands === "computer" ? hostSandbox : sandbox, timeoutMs: settings.commandTimeoutMs, signal: controller.signal });
+    for (const c of checks) emit("check_result", { ...c, output: c.output?.slice(-1500), round: "your saved files" });
+    if (controller.signal.aborted && controller.signal.reason === SHUTDOWN) {
+      db.prepare(`UPDATE runs SET status='queued', worker_id=NULL, worker_pid=NULL WHERE id=?`).run(run.id);
+      return;
+    }
+    const verdict = verdictOf(checks);
+    if (checks.length) recordTested(run, "your saved files", "yours", checks, emit);
+    const line: Record<string, string> = {
+      verified: "All checks passed on your saved files.",
+      checks_failed: "Some checks failed on your saved files.",
+      unverified: "The checks could not all run (see below), so your files are not verified.",
+      not_applicable: "No checks found for this project (Runback can run Node tests and npm scripts), so your files are not tested.",
+    };
+    const finalText = [line[verdict], ...checks.map((c) => `- ${c.status.toUpperCase()}: ${c.label}${c.command ? ` (\`${c.command}\`)` : ""}: ${c.detail}`)].join("\n");
+    db.prepare(`UPDATE runs SET orchestration=? WHERE id=?`).run(
+      JSON.stringify({ strategy: "direct", reason: "Re-run checks on your saved files (no model).", phase: "done", modelId: run.model_id, roles: {}, checks, verdict }),
+      run.id,
+    );
+    emit("run_finished", { status: verdict === "checks_failed" ? "checks_failed" : "succeeded", verdict, steps: 0, modelCalls: 0, costUsd: 0 });
+    finishRun(db, run.id, { status: controller.signal.aborted ? "cancelled" : verdict === "checks_failed" ? "checks_failed" : "succeeded", finalText, usage: { inputTokens: 0, outputTokens: 0 }, costUsd: 0, steps: 0, modelCalls: 0 });
   };
 
   const tick = () => {
@@ -527,7 +654,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       activeReviews.set(claimed.id, { controller, done });
     }
     while (active.size < concurrency) {
-      const run = claimNextRun(db, id, process.pid);
+      const run = claimNextRun(db, id, process.pid, { editorRuns: opts.editorRuns });
       if (!run) break;
       log(`claimed ${run.id} (attempt ${run.attempts})`);
       const controller = new AbortController();
@@ -635,6 +762,17 @@ export function saveCheckpoint(db: Db, run: RunRow, state: RunState, emit: (type
 
 /** Approval gate backed by the approvals table. Survives worker restarts. */
 export class DbApprovalGate implements ApprovalGate {
+  /** Read fresh each time: the user can switch "Approve: Auto" on during the run. Editor chats only. */
+  private autoApprove(): boolean {
+    const run = getRun(this.db, this.runId);
+    if (!run?.editor_folder) return false;
+    try {
+      return (JSON.parse(run.settings) as { autoApprove?: boolean }).autoApprove === true;
+    } catch {
+      return false;
+    }
+  }
+
   constructor(
     private readonly db: Db,
     private readonly runId: string,
@@ -647,9 +785,16 @@ export class DbApprovalGate implements ApprovalGate {
     const scoped = this.scope === "main" ? call : { ...call, id: `${this.scope}:${call.id}` };
     const row = upsertApproval(this.db, this.runId, scoped, reason);
     if (row.status !== "pending") return Promise.resolve(row.status);
+    // "Approve: Auto" (VS Code chats): approved at once, recorded like a click.
+    if (this.autoApprove()) {
+      decideApproval(this.db, row.id, "approved");
+      return Promise.resolve("approved");
+    }
     setRunStatus(this.db, this.runId, "awaiting_approval");
     return new Promise((resolve, reject) => {
       const check = () => {
+        // Switched to Auto while this was waiting.
+        if (this.autoApprove()) decideApproval(this.db, row.id, "approved");
         const current = getApproval(this.db, row.id);
         if (current && current.status !== "pending") {
           clearInterval(timer);

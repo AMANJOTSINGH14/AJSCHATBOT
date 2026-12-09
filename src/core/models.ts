@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { repoRoot } from "../config";
 import { ScriptedMockProvider, type MockScript } from "./providers/mock";
-import { approvalScenario, chatScenario, docsScenario, exploreScenario, fixTestsScenario, paymentScenario, slowScenario, teamScenario } from "./providers/mockScenarios";
+import { approvalScenario, chatScenario, docsScenario, exploreScenario, fixTestsScenario, paymentScenario, slowScenario, teamScenario, editorScenario } from "./providers/mockScenarios";
 import type { ModelProvider, Pricing } from "./types";
 
 // Model catalog: scripted mocks (built in) + live models (config/models.json).
@@ -111,6 +111,8 @@ export const MOCK_MODELS: ModelInfo[] = [
     paymentScenario(false),
     300,
   ),
+  mock("mock-editor-v1", "Mock · VS Code edits (named files)", "For the VS Code extension: edits the files named in your message, 'create x.txt' creates one, 'binary' adds a binary file, 'test' runs npm test.", editorScenario, 300),
+  mock("mock-editor-slow-v1", "Mock · VS Code edits, slowly", "Same as the VS Code edits mock, but waits ~2 s per step so you can edit the same file while it works.", editorScenario, 2000),
   mock(
     "mock-docs-v1",
     "Mock · look up the reference docs (MCP)",

@@ -33,6 +33,19 @@ export interface RunSettings {
   contextBudgetTokens: number;
   /** Offer the read-only MCP tools from config/mcp.json (Milestone 7). Off by default. */
   mcp: boolean;
+  /**
+   * Where the agent's commands run. "sandbox": a locked-down Docker container per command (no
+   * network, Node only; the default). VS Code chats offer "computer" (this computer, your installed
+   * tools; you approve EVERY command) and "docker" (one container per reply with network, so
+   * packages can be installed; you approve every command outside the safe list).
+   */
+  commands?: "sandbox" | "computer" | "docker";
+  /**
+   * VS Code chats only, the user's switch: approve everything this chat would ask about, without asking
+   * (the agent decides). Hard denials still apply. Never read from a request (sanitizeSettings drops it);
+   * set by the token-protected editor routes and read fresh by the worker while it waits.
+   */
+  autoApprove?: boolean;
 }
 
 export const DEFAULT_SETTINGS: RunSettings = {
@@ -110,6 +123,9 @@ export function evaluatePermission(call: ToolCall, settings: RunSettings): Permi
         return { decision: "allow", reason: "Read-only MCP tool, allow-listed in config/mcp.json." };
       }
       return { decision: "deny", reason: `Unknown tool "${call.name}".` };
+    case "command_output":
+      // Reads (or stops) a program this reply started after the user approved it.
+      return { decision: "allow", reason: "Output of a program this reply started (or stopping it)." };
     case "get_reference":
       // Sensitive references are escalated to "ask" by the harness's reference hook.
       return { decision: "allow", reason: "Re-reading an earlier tool output stored by the harness." };
@@ -132,9 +148,27 @@ export function evaluatePermission(call: ToolCall, settings: RunSettings): Permi
         reason: `Replaces the WHOLE of "${p ?? "?"}"${typeof call.args.reason === "string" && call.args.reason.trim() ? ` (agent's reason: ${call.args.reason.trim().slice(0, 300)})` : ""}. Ordinary changes use targeted edits, which don't ask.`,
       };
     case "run_command": {
+      const command = String(call.args.command ?? "").trim();
+      // This computer / Docker (editor chats): a real shell, so the agent can install and chain
+      // steps like in a terminal. The user approves the exact command line.
+      if (settings.commands === "computer") {
+        if (!command) return { decision: "deny", reason: "Empty command." };
+        return { decision: "ask", reason: "Runs in a shell on this computer with your installed tools (starting in the turn's working copy). It can install software. Approve only if you trust this command." };
+      }
+      if (settings.commands === "docker") {
+        if (!command) return { decision: "deny", reason: "Empty command." };
+        let plain: string[] | undefined;
+        try {
+          plain = parseCommand(command);
+        } catch {
+          plain = undefined;
+        }
+        if (plain && isApprovedCommand(plain)) return { decision: "allow", reason: "Pre-approved build/test command." };
+        return { decision: "ask", reason: "Runs in this reply's Docker container (network on, packages can be installed)." };
+      }
       let argv: string[];
       try {
-        argv = parseCommand(String(call.args.command ?? ""));
+        argv = parseCommand(command);
       } catch (err) {
         return { decision: "deny", reason: (err as Error).message };
       }

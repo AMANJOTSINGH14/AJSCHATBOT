@@ -3,10 +3,35 @@ import path from "node:path";
 import type { RunJournal } from "./journal";
 import { ToolInputError, resolveInsideWorkspace } from "./paths";
 import { isSensitivePath, parseCommand, type RunSettings } from "./policy";
+
+/** Shortest time limit for a command run by a real-shell runner: installs take minutes. */
+export const INSTALL_TIMEOUT_MS = 10 * 60_000;
+
+function missingProgramHint(output: string, sandbox: Sandbox): string {
+  const name = missingProgram(output);
+  if (!name) return "";
+  const how = sandbox.installHint?.(name);
+  return (
+    `--- note from Runback ---\n"${name}" is not installed here. ` +
+    (how ? `${how} ` : "") +
+    "Your next step: run that install command (the user gets an Approve button), then run your command again. " +
+    "Do not stop here, do not switch to a different language or tool, and do not claim it ran. If the user denies the install, tell them what to install."
+  );
+}
+
+function describeBackground(st: BackgroundStatus): string {
+  const state = st.running
+    ? `RUNNING in the background as ${st.id} (for ${Math.round(st.runningForMs / 1000)} s). Check it with command_output id '${st.id}'; it stops when your reply ends.`
+    : `EXITED with code ${st.exitCode} (${st.id}).`;
+  return [state, st.stdout ? `--- stdout ---\n${tail(st.stdout)}` : "", st.stderr ? `--- stderr ---\n${tail(st.stderr)}` : ""].filter(Boolean).join("\n");
+}
 import { findToolSpec, MUTATING_TOOLS } from "./tools";
 import type { ToolCall, ToolResult } from "./types";
 import { changedPaths, hashFile, sha256, snapshotHashes, walkFiles } from "./workspace";
 import { SandboxUnavailableError, type Sandbox } from "../sandbox/docker";
+import { missingProgram } from "./missingProgram";
+export { missingProgram };
+import type { BackgroundStatus } from "../sandbox/background";
 
 // Executes ALREADY-PERMITTED tool calls. Permission decisions happen earlier,
 // in the pre-tool hooks (see hooks.ts). File tools run in harness code against
@@ -154,19 +179,50 @@ async function runReadOrCommand(
       if (!ref) return { result: fail(call, `No stored reference "${args.id}".`) };
       return { result: ok(call, truncate(`Stored output of ${ref.name} ${ref.target}:\n${ref.output}`)) };
     }
+    case "command_output": {
+      if (!ctx.sandbox.background) return { result: fail(call, "No background programs in this run.") };
+      const st = await ctx.sandbox.background(args.id, args.stop === "true");
+      if (!st) return { result: fail(call, `No background program "${args.id}".`) };
+      return { result: ok(call, describeBackground(st)) };
+    }
     case "run_command": {
-      const argv = parseCommand(args.command);
+      if (args.background === "true") {
+        if (!ctx.sandbox.startBackground) return { result: fail(call, "Background programs are not available here: run commands that finish.") };
+        let st;
+        try {
+          st = await ctx.sandbox.startBackground(String(args.command ?? "").trim(), {
+            workspace: root,
+            timeoutMs: INSTALL_TIMEOUT_MS,
+            network: ctx.settings.network,
+            signal: ctx.signal,
+            readOnlyPaths: ctx.readOnlyPaths,
+          });
+        } catch (err) {
+          if (err instanceof SandboxUnavailableError) return { result: fail(call, `Sandbox unavailable, command NOT executed: ${err.message}`) };
+          return { result: fail(call, (err as Error).message) };
+        }
+        if (ctx.signal?.aborted) throw new CommandAborted();
+        const started = st.running || st.exitCode === 0;
+        return { result: { callId: call.id, name: call.name, ok: started, output: `$ ${st.command}   (${ctx.sandbox.where?.(ctx.settings.network) ?? "sandbox"}, background)\n${describeBackground(st)}` } };
+      }
+      // A runner with a real shell (this computer / the reply's Docker container) gets the whole
+      // command line; the locked sandbox gets plain words only.
+      const shell = ctx.sandbox.runShell ? String(args.command ?? "").trim() : undefined;
+      const argv = shell === undefined ? parseCommand(args.command) : undefined;
+      // Installs take minutes: shell runners get at least INSTALL_TIMEOUT_MS (Stop still works).
+      const timeoutMs = shell === undefined ? ctx.settings.commandTimeoutMs : Math.max(ctx.settings.commandTimeoutMs, INSTALL_TIMEOUT_MS);
       ctx.journal.startTool(call.id);
       const before = snapshotHashes(root);
       let res;
       try {
-        res = await ctx.sandbox.runCommand(argv, {
+        const runOpts = {
           workspace: root,
-          timeoutMs: ctx.settings.commandTimeoutMs,
+          timeoutMs,
           network: ctx.settings.network,
           signal: ctx.signal,
           readOnlyPaths: ctx.readOnlyPaths,
-        });
+        };
+        res = shell !== undefined ? await ctx.sandbox.runShell!(shell, runOpts) : await ctx.sandbox.runCommand(argv!, runOpts);
       } catch (err) {
         if (err instanceof SandboxUnavailableError) {
           return {
@@ -179,17 +235,20 @@ async function runReadOrCommand(
       if (res.cancelled) throw new CommandAborted();
       const changedFiles = changedPaths(before, snapshotHashes(root));
       const status = res.timedOut
-        ? `TIMED OUT after ${ctx.settings.commandTimeoutMs} ms`
+        ? `TIMED OUT after ${timeoutMs} ms`
         : res.cancelled
           ? "CANCELLED"
           : `exit code ${res.exitCode}`;
       const output = [
-        `$ ${argv.join(" ")}   (sandbox: network ${ctx.settings.network ? "on" : "off"})`,
+        `$ ${shell ?? argv!.join(" ")}   (${ctx.sandbox.where?.(ctx.settings.network) ?? `sandbox: network ${ctx.settings.network ? "on" : "off"}`})`,
         rerunAfterCrash ? "(re-run after worker restart)" : "",
         status,
         res.stdout ? `--- stdout ---\n${tail(res.stdout)}` : "",
         res.stderr ? `--- stderr ---\n${tail(res.stderr)}` : "",
         changedFiles.length ? `--- files changed by the command ---\n${changedFiles.join("\n")}` : "",
+        // A program that isn't installed: say so plainly, with how to install it here (real models
+        // otherwise tend to give up or quietly switch to another language).
+        shell !== undefined && res.exitCode !== 0 ? missingProgramHint(res.stdout + "\n" + res.stderr, ctx.sandbox) : "",
       ]
         .filter(Boolean)
         .join("\n");

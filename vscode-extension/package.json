@@ -1,0 +1,94 @@
+{
+  "name": "runback",
+  "displayName": "Runback",
+  "description": "Chat with Runback about the open folder, review the agent's changes in VS Code's diff view, and apply them without overwriting your work.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.cjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "runback",
+          "title": "Runback",
+          "icon": "media/runback.svg"
+        }
+      ]
+    },
+    "views": {
+      "runback": [
+        {
+          "type": "webview",
+          "id": "runback.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "runback.start",
+        "title": "Runback: Start Runback (opens a terminal)"
+      },
+      {
+        "command": "runback.locate",
+        "title": "Runback: Where is Runback?"
+      },
+      {
+        "command": "runback.newChat",
+        "title": "Runback: New chat"
+      },
+      {
+        "command": "runback.applyAll",
+        "title": "Runback: Apply all changes"
+      },
+      {
+        "command": "runback.recheck",
+        "title": "Runback: Re-run checks on my files"
+      }
+    ],
+    "configuration": {
+      "title": "Runback",
+      "properties": {
+        "runback.enginePath": {
+          "type": "string",
+          "default": "",
+          "description": "The Runback folder (the repository with package.json). Start Runback opens its terminal there. Empty: the folder this extension was loaded from, or ask."
+        },
+        "runback.dataDir": {
+          "type": "string",
+          "default": "",
+          "description": "Runback's data folder, if you moved it with HANDOFF_LAB_DATA_DIR. Empty: <enginePath>/.data."
+        },
+        "runback.runCommands": {
+          "type": "string",
+          "enum": [
+            "computer",
+            "docker"
+          ],
+          "default": "computer",
+          "enumDescriptions": [
+            "On this computer, with your installed tools (Python, npm, …). You approve every command.",
+            "In a Docker container for each reply (network on; the agent can install packages). You approve every command outside the safe list."
+          ],
+          "description": "Where the agent's commands run in new chats. You can also switch it in the chat panel."
+        },
+        "runback.autoApprove": {
+          "type": "boolean",
+          "default": false,
+          "description": "Approve: Auto. The agent runs every command and action without asking you (installs included), in new chats. You can also switch it in the chat panel."
+        }
+      }
+    }
+  }
+}

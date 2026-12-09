@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
+import type { BackgroundStatus } from "./background";
 
 // Runs build/test commands for generated code inside a locked-down Docker container.
 // If Docker is not usable, commands are REFUSED (never run on the host).
@@ -25,7 +26,7 @@ export interface RunCommandOptions {
 
 export interface SandboxStatus {
   available: boolean;
-  kind: "docker" | "none" | "fake";
+  kind: "docker" | "none" | "fake" | "host";
   image: string;
   /** Human-readable explanation, especially when unavailable. */
   detail: string;
@@ -35,6 +36,27 @@ export interface SandboxStatus {
 export interface Sandbox {
   status(): Promise<SandboxStatus>;
   runCommand(argv: string[], opts: RunCommandOptions): Promise<CommandResult>;
+  /**
+   * Run the agent's whole command line in a real shell (pipes, &&, quotes, installs). Only the
+   * runners the user picked for editor chats have this (this computer, the reply's Docker
+   * container); the user approves each command line first. The locked sandbox does not.
+   */
+  runShell?(command: string, opts: RunCommandOptions): Promise<CommandResult>;
+  /**
+   * Start a command line that keeps running (a server, a watcher) and return after its first output
+   * (or its exit). Same runners as runShell; the user approves it first. Stopped when the reply ends.
+   */
+  startBackground?(command: string, opts: RunCommandOptions): Promise<BackgroundStatus>;
+  /** How to install a missing program with this runner (shown to the model after "not found"). */
+  installHint?(program: string): string;
+  /** Output and state of a program started with startBackground; `stop` stops it first. */
+  background?(id: string, stop: boolean): Promise<BackgroundStatus | undefined>;
+  /** Where a command ran, for its output line (default: "sandbox: network on/off"). */
+  where?(network: boolean): string;
+  /** The run_command tool's description for the model, when this runner differs from the locked sandbox. */
+  toolDescription?(): string;
+  /** Release anything held for the run (e.g. a container). */
+  dispose?(): Promise<void>;
 }
 
 export class SandboxUnavailableError extends Error {}
@@ -218,7 +240,7 @@ function sandboxUser(): string {
 }
 
 /** Minimal environment for invoking the docker CLI: enough to find the daemon, nothing else. */
-function dockerClientEnv(): NodeJS.ProcessEnv {
+export function dockerClientEnv(): NodeJS.ProcessEnv {
   const keep = ["PATH", "Path", "PATHEXT", "SystemRoot", "SYSTEMROOT", "HOME", "USERPROFILE", "APPDATA",
     "LOCALAPPDATA", "ProgramData", "ProgramFiles", "TEMP", "TMP", "DOCKER_HOST", "DOCKER_CONTEXT",
     "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR"];

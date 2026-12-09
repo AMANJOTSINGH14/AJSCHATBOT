@@ -64,6 +64,7 @@ The browser only reads and writes SQLite through the server. All agent work happ
 | Compare from here | `startComparison()` in `src/server/compareService.ts`, `buildBranchState()` in `src/core/handoff.ts` | Restores a checkpoint into independent branches, with an identical start and the same grader. Paid branches need an explicit spend confirmation. |
 | Evaluator | `runEval()` in `src/eval/runner.ts`, `gradeWorkspace()` in `src/eval/grade.ts` | Optional benchmark with hidden read-only graders. Harness (deterministic) and model (measured) results are kept apart. |
 | MCP (optional) | `connectMcp()` in `src/mcp/toolset.ts` | A read-only docs server over stdio. Only tools that are allow-listed and declared read-only are offered. |
+| VS Code extension | `Controller` in `vscode-extension/src/controller.ts`, `applyChanges()` in `vscode-extension/src/apply.ts`, `decide()` in `vscode-extension/src/applyRules.ts`; engine side `takeTurnSnapshot()` in `src/core/editorSnapshot.ts`, `src/server/editorService.ts` | Editor chats: a frozen snapshot of your saved files per turn, Apply only where your text still equals the turn's start (one all-or-nothing edit), and a record of exactly what was tested. See [VSCODE.md](VSCODE.md). |
 | UI | `App` in `src/web/App.tsx`, `src/web/Compare.tsx`, `src/web/Benchmarks.tsx` | Start Run, Live Timeline, Rules & context, Verification report, Compare, Benchmarks. |
 
 ## One run, step by step
@@ -100,7 +101,19 @@ The browser only reads and writes SQLite through the server. All agent work happ
 | `benchmark_results`, `eval_batches` | Benchmark rows: kind, what is measured (harness or model), fixture and grader versions, detail |
 | `memory_entries`, `memory_changes`, `chat_memory`, `chat_index` | Memory (M16): one row per remembered fact (scope `user` or `project:…`, category, active or history); every change with what it replaced, for Undo; per chat: incognito, frozen categories and the rendered system block with the memory version it was built from; an FTS5 index of finished, non-incognito turns. `runs.memory` holds what memory did for that turn |
 
-The schema is versioned (`user_version`, currently 18). Older databases are migrated in place and keep their runs. The attachments table stores the file bytes in the account workspace database with one owning run or queued message. Journals and checkpoints carry only file metadata. The worker supplies the original bytes to the selected provider for the attached turn.
+The schema is versioned (`user_version`, currently 19; v19 adds editor chats: `runs.editor_folder`, `editor_snapshot`, `check_only`, `tested` and the `editor_discards` table). Older databases are migrated in place and keep their runs. The attachments table stores the file bytes in the account workspace database with one owning run or queued message. Journals and checkpoints carry only file metadata. The worker supplies the original bytes to the selected provider for the attached turn.
+
+## VS Code: editor chats (Milestone 17)
+
+```
+VS Code ── extension host (token from <data dir>/engine.json) ──HTTP /api/editor/* + Bearer──▶ server ──▶ SQLite ◀── worker
+   │  panel (webview: renders state, no network, strict CSP)                                           │
+   │  Apply = WorkspaceEdit in YOUR editor                                                             ├─ turn start: snapshot of your SAVED files
+   └─ diffs: runback-file:/base|agent/<run>/<path>                                                       │  (Git-filtered) → baseline + workspace
+                                                                                                         └─ checks → tested fingerprint
+```
+
+An editor chat is an ordinary chat whose runs have `editor_folder` set. The server never copies at send time. The worker takes the snapshot when the turn starts, so a queued message sees edits saved while it waited. Carry-forward, drop and discard happen in `takeTurnSnapshot()`. Apply runs in the extension, because only VS Code knows your unsaved text. The engine supplies content keys (sha256, CRLF-insensitive, from `src/core/contentKey.ts`, shared by both sides), and the extension decides with `decide()`. The tested fingerprint is written right after the final checks run, and only if a check command actually executed. A check-only turn (`check_only = 1`) skips the model entirely.
 
 ## Chat context across turns
 
@@ -194,6 +207,7 @@ src/worker/     background worker
 src/eval/       optional benchmark (runner, hidden-grader runner, task versions)
 src/mcp/        optional read-only MCP client + docs server
 src/web/        React UI
+vscode-extension/ the VS Code extension (host code, the chat panel, integration tests)
 src/cli/        demo launcher, eval CLI, end-to-end check
 config/         models.json (prices, limits), routing.json, mcp.json
 fixtures/       sample projects (read-only sources)

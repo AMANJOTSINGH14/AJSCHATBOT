@@ -18,6 +18,7 @@ import { getRoutingPrefs, healthCheck, recordRouteDecision } from "../store/rout
 import { TOOL_SPECS } from "../core/tools";
 import { checkOutputDir, createOutputDir, type OutputDirCheck } from "../core/outputDir";
 import { inspectSource, prepareRunDirs } from "../core/workspace";
+import { listFolderFiles } from "../core/editorSnapshot";
 import { appendEvent, benchmarkSummaries, getRun, insertRun, type Db } from "../store/db";
 import { resumeWithConnection, retryPausedRun, SqliteJournal, switchPausedRunModel } from "../store/queue";
 import { catalogWith, connectionForModel, findModelWith } from "../connections/catalog";
@@ -32,7 +33,12 @@ import { attachImport, knownSecrets, prepareImport, type ImportInput } from "./c
  * "chat" = Just chat: a conversation with no project, no files and no tools.
  * "empty" = a new project: `outputDir` (required) is the folder the user chose; each finished turn is saved there.
  */
-export type SourceInput = { kind: "fixture"; name: string } | { kind: "path"; path: string } | { kind: "empty"; outputDir: string } | { kind: "chat" };
+export type SourceInput =
+  | { kind: "fixture"; name: string }
+  /** `editor: true` (Milestone 17, VS Code): a LIVE folder: every turn starts from a fresh snapshot of its saved files. */
+  | { kind: "path"; path: string; editor?: boolean }
+  | { kind: "empty"; outputDir: string }
+  | { kind: "chat" };
 
 export interface EnqueueInput {
   task: string;
@@ -40,6 +46,15 @@ export interface EnqueueInput {
   /** "auto" or an exact model ID. */
   modelId: string;
   settings?: Partial<RunSettings>;
+  /**
+   * Where the agent's commands run, for VS Code chats only. NEVER read from a request's settings
+   * (`sanitizeSettings` drops it): the hosted service shares this code, and "computer" runs commands
+   * on the server's machine. Set only by the token-protected editor routes and copied by follow-ups
+   * from the previous turn, which the server stored itself.
+   */
+  commands?: "computer" | "docker";
+  /** VS Code chats only, like `commands`: approve everything without asking. Never from request settings. */
+  autoApprove?: boolean;
   /** Which live providers may receive this run's data. Defaults to config/routing.json. */
   dataPolicy?: Partial<DataPolicy>;
   /** Extra rules, one per line (e.g. "Do not edit legacy/."). Pinned in the constraint ledger with source "rules". */
@@ -94,8 +109,9 @@ export function planRoute(
   const baseConfig = withPrefs(loadRoutingConfig(), getRoutingPrefs(db));
   // With nothing connected, a chat falls back to the scripted demo CHAT model (it says plainly that it is a demo).
   const config = source.kind === "chat" ? { ...baseConfig, scriptedFallbackModel: "mock-chat-v1" } : baseConfig;
-  const sourceInfo = source.dir ? inspectSource(source.dir) : undefined; // throws if too large
-  const settings = sanitizeSettings(input.settings);
+  // Editor chats (Milestone 17) count only the files a snapshot would copy (Git's view of the project).
+  const sourceInfo = source.editorFolder ? { files: listFolderFiles(source.editorFolder, { exclude: [paths.dataDir] }).files.length } : source.dir ? inspectSource(source.dir) : undefined; // throws if too large
+  const settings: RunSettings = { ...sanitizeSettings(input.settings), ...(input.commands ? { commands: input.commands } : {}), ...(input.commands && input.autoApprove ? { autoApprove: true } : {}) };
   const policy = sanitizePolicy(input.dataPolicy, config);
   const connections = new ConnectionStore(db, paths.dataDir);
   if (file && input.modelId !== "auto") requireAttachmentSupport(findModelWith(connections, input.modelId)?.provider);
@@ -196,6 +212,8 @@ interface ResolvedSource {
   outputDir?: string;
   /** Set when the save folder still has to be created (first turn only). */
   outputCheck?: OutputDirCheck;
+  /** Milestone 17: the live folder of a VS Code chat (snapshotted by the worker when each turn starts). */
+  editorFolder?: string;
 }
 
 function resolveSource(paths: AppPaths, source: SourceInput): ResolvedSource {
@@ -219,12 +237,25 @@ function resolveSource(paths: AppPaths, source: SourceInput): ResolvedSource {
   const dir = String(source.path ?? "").trim();
   if (!path.isAbsolute(dir)) throw new Error("Folder path must be absolute.");
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`Folder not found: ${dir}`);
+  if ((source as { editor?: unknown }).editor === true) return resolveEditorFolder(paths, dir);
   const real = fs.realpathSync(dir);
   const data = path.resolve(paths.dataDir);
   if (real === data || real.startsWith(data + path.sep) || data.startsWith(real + path.sep)) {
     throw new Error("That folder contains (or is inside) AJS's data directory; pick a different folder.");
   }
   return { dir: real, kind: "path", label: real, note: describeGitState(real) };
+}
+
+/**
+ * Milestone 17: a VS Code folder. AJS's own data directory may be inside it (e.g. working on this
+ * repository): it is never part of a snapshot, so that is allowed here. A folder INSIDE the data
+ * directory is not.
+ */
+function resolveEditorFolder(paths: AppPaths, dir: string): ResolvedSource {
+  const real = fs.realpathSync.native(dir);
+  const data = path.resolve(paths.dataDir);
+  if (real === data || real.startsWith(data + path.sep)) throw new Error("That folder is inside AJS's data directory; open a project folder instead.");
+  return { dir: real, kind: "path", label: real, note: "VS Code folder: each turn starts from a fresh snapshot of your saved files.", editorFolder: real };
 }
 
 /** A short note about uncommitted changes in a git source (they are copied as-is). */
@@ -276,7 +307,8 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
   if (source.outputCheck) createOutputDir(source.outputCheck);
   const runId = newRunId();
   const runDir = path.join(paths.runsDir, runId);
-  const { baseline, workspace } = prepareRunDirs(source.dir, runDir);
+  // Editor chats: nothing is copied now; the worker snapshots the folder's saved files when the turn starts.
+  const { baseline, workspace } = source.editorFolder ? emptyRunDirs(runDir) : prepareRunDirs(source.dir, runDir);
   db.transaction(() => {
     insertRun(db, {
       id: runId,
@@ -299,6 +331,7 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
       output_dir: source.outputDir ?? null,
       chat_history: continuation?.chatHistory || imported ? JSON.stringify({ state: "pending" }) : null,
       review_before_save: input.reviewBeforeSave === true ? 1 : 0,
+      editor_folder: source.editorFolder ?? null,
       ...(connection.needsConnection
         ? { status: "paused", pause_kind: "needs_connection", paused_reason: `${connection.reason}. Connect it, then resume: the run starts from its checkpoint with the same provider and model.` }
         : {}),
@@ -336,6 +369,13 @@ export function enqueueRun(db: Db, paths: AppPaths, input: EnqueueInput, continu
   });
   if (imported) attachImport(db, runId, imported);
   return { runId, workspace, baseline, route: { ...decision, connection } };
+}
+
+function emptyRunDirs(runDir: string): { baseline: string; workspace: string } {
+  const baseline = path.join(runDir, "baseline");
+  const workspace = path.join(runDir, "workspace");
+  for (const d of [baseline, workspace]) fs.mkdirSync(d, { recursive: true });
+  return { baseline, workspace };
 }
 
 /** Retry a paused run on the same model AND the same connection (e.g. after waiting for a quota to reset). */

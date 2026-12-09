@@ -7,7 +7,7 @@ import type { RunEvent } from "../core/harness";
 
 export type Db = Database.Database;
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "step_limit", "time_limit", "budget_exceeded", "checks_failed"];
 
@@ -80,6 +80,14 @@ export interface RunRow {
   cached_tokens: number;
   /** Milestone 16: JSON TurnMemory (memory used, past-chat searches, what was saved). Null = memory not involved. */
   memory: string | null;
+  /** Milestone 17: the VS Code folder this chat works on; every turn starts from a fresh snapshot of its saved files. Null = not an editor chat. */
+  editor_folder: string | null;
+  /** Milestone 17: JSON EditorSnapshotResult, set once when the turn's snapshot was taken (never retaken on resume). */
+  editor_snapshot: string | null;
+  /** Milestone 17: 1 = "Re-run checks on my files": no model, only the project's checks on a snapshot of the saved files. */
+  check_only: number;
+  /** Milestone 17: JSON TestedRecord: exactly which file versions the turn's final checks ran on. */
+  tested: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -351,6 +359,22 @@ function migrate(db: Db): void {
     }
     db.pragma("user_version = 18");
   }).immediate();
+  // Milestone 17: chats from the VS Code extension (a live folder, snapshotted at every turn start).
+  if (version < 19) db.transaction(() => {
+    const cols = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has("editor_folder")) db.exec(`ALTER TABLE runs ADD COLUMN editor_folder TEXT`);
+    if (!cols.has("editor_snapshot")) db.exec(`ALTER TABLE runs ADD COLUMN editor_snapshot TEXT`);
+    if (!cols.has("check_only")) db.exec(`ALTER TABLE runs ADD COLUMN check_only INTEGER NOT NULL DEFAULT 0`);
+    if (!cols.has("tested")) db.exec(`ALTER TABLE runs ADD COLUMN tested TEXT`);
+    db.exec(`CREATE TABLE IF NOT EXISTS editor_discards (
+      run_id TEXT NOT NULL,
+      path TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (run_id, path)
+    )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS runs_editor_folder ON runs(editor_folder)`);
+    db.pragma("user_version = 19");
+  }).immediate();
 }
 
 /** Milestone 9: provider connections (no secrets here: those live in the encrypted secret store), app settings, run pinning. */
@@ -601,7 +625,7 @@ export function insertRun(
     Partial<
       Pick<
         RunRow,
-        "constraints" | "rules" | "parent_run_id" | "checkpoint_id" | "comparison_id" | "branch_label" | "handoff_kind" | "handoff_text" | "grader_id" | "start_manifest" | "connection_id" | "status" | "paused_reason" | "pause_kind" | "output_dir" | "chat_history" | "review_before_save"
+        "constraints" | "rules" | "parent_run_id" | "checkpoint_id" | "comparison_id" | "branch_label" | "handoff_kind" | "handoff_text" | "grader_id" | "start_manifest" | "connection_id" | "status" | "paused_reason" | "pause_kind" | "output_dir" | "chat_history" | "review_before_save" | "editor_folder" | "check_only"
       >
     >,
 ): void {
@@ -609,12 +633,14 @@ export function insertRun(
     `INSERT INTO runs (id, task, source_kind, source_label, source_note, model_id, provider, status, settings,
                        run_dir, baseline, workspace, route, data_policy, constraints, rules,
                        parent_run_id, checkpoint_id, comparison_id, branch_label, handoff_kind, handoff_text, grader_id, start_manifest,
-                       connection_id, paused_reason, pause_kind, output_dir, chat_history, review_before_save, created_at)
+                       connection_id, paused_reason, pause_kind, output_dir, chat_history, review_before_save, editor_folder, check_only, created_at)
      VALUES (@id, @task, @source_kind, @source_label, @source_note, @model_id, @provider, @status, @settings,
              @run_dir, @baseline, @workspace, @route, @data_policy, @constraints, @rules,
              @parent_run_id, @checkpoint_id, @comparison_id, @branch_label, @handoff_kind, @handoff_text, @grader_id, @start_manifest,
-             @connection_id, @paused_reason, @pause_kind, @output_dir, @chat_history, @review_before_save, @created_at)`,
+             @connection_id, @paused_reason, @pause_kind, @output_dir, @chat_history, @review_before_save, @editor_folder, @check_only, @created_at)`,
   ).run({
+    editor_folder: null,
+    check_only: 0,
     constraints: null,
     rules: null,
     parent_run_id: null,

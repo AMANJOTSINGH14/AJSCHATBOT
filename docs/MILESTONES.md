@@ -125,3 +125,76 @@ Score each message locally (light / standard / heavy) and let Auto pick the chea
 Remember the user across chats: one short, editable entry per fact in SQLite, in categories (About you, Response style, Coding, Work & goals, Learning, Interests & hobbies, Food & lifestyle, Tools & setup, Other), plus project memory scoped to one project. Response style + About you go with every chat; the categories a chat's first message needs are frozen into its system prompt (refreshed only on an explicit remember/forget or a manual edit, so the provider's prompt cache keeps working); categories a later message needs go with that message only. Category selection is local and deterministic. After the reply, a local filter decides whether one small-model call is worth it; that call answers strictly ADD / UPDATE(id) / DELETE(id) / NOOP against the current entries (UPDATE moves the old entry to History). Explicit "remember / forget" is applied locally before the reply. Past-chat search: SQLite FTS5 (porter stemming, bm25, stopword-free OR query), on a recall question or through the `search_past_chats` tool (offered only when there are earlier chats to search); results go with the message, never the cached prefix. Settings → Memory (edit, delete, add, History, pause, reset, switches), Incognito for a new chat, a note under each reply (used, saved + Undo, searched + links). Hosted: memory private per person; the admin can turn it off.
 
 **Acceptance (mocks):** deterministic category selection; caps; frozen system block byte-identical across turns and refreshed only by explicit/manual changes; late categories in the message only; filter skips questions and requests; extractor contract and strict parsing; UPDATE → History → Undo; secrets never saved, sensitive only on request; incognito and pause; project scope; recall search vs an unrelated question; tool search; reset; hosted isolation and admin switch. Focused tests, `npm test`, `npm run e2e`; results in PROJECT_STATUS.md.
+
+### Milestone 17 — Runback in VS Code: the safe core loop (COMPLETE 2026-12-08)
+
+**Goal.** Chat with Runback from a VS Code sidebar about the open folder, review the agent's changes in VS Code's own diff view, and apply them without ever overwriting your work, while always showing exactly what was tested.
+
+**Needs.** The Runback server and worker running (`npm run demo`), Node 18.18+ installed, Docker for commands and checks (without it: file edits still work, commands are refused, results say "Not tested").
+
+**A. Connection and security**
+- On start, the server writes `<data dir>/engine.json` (port, pid, random 32-byte token, start time) and deletes it on a clean exit.
+- Every `/api` request: Host must be localhost / 127.0.0.1 / [::1] (403 otherwise, blocks DNS rebinding); an Origin header, if present, must be a loopback http origin (403 otherwise, blocks other websites).
+- New `/api/editor/*` routes require `Authorization: Bearer <token>` (401 otherwise). Existing routes keep working for the web app as today; the extension sends the token on every call.
+- The webview never sees the token: all network calls go through the extension host. Strict Content-Security-Policy (no remote code, nonce scripts).
+- Panel states: Connected / Not running → **Start Runback** opens a visible VS Code terminal with `npm run demo` (setting `runback.enginePath`; default: the repo the extension lives in). No hidden background process.
+
+**B. Chat panel (one folder: the first workspace folder)**
+- Activity-bar view "Runback": this folder's editor chats, open one, new chat, send, Stop, queued messages (existing queue).
+- Model picker: Auto + available models from `/api/config`; before sending, the route preview (model, why, estimated first-call cost) from `/api/route/preview`.
+- Context chips with an estimated token count (same ~3.5 chars/token estimate as the engine) and × to remove: Selection and Active file (added automatically when present), Problems (errors + warnings in open files, at most 50), Git changes (`git diff HEAD`, capped at ~8k tokens). Chips go with the message as clearly labelled blocks.
+- Unsaved files when sending: "Save all and send" or "Send anyway (the agent sees the saved versions)".
+- Replies render with the web app's `ChatAnswer` (reused React component).
+
+**C. Each turn starts from a frozen snapshot of your saved files**
+- At turn start (in the worker, so edits made while a message was queued count), the folder is copied into the turn's own baseline and workspace. Git repos: only files `git ls-files --cached --others --exclude-standard` lists (so `.env`, `dist/`, etc. are excluded when ignored); other folders: today's rule (skip `.git`, `node_modules`). Each turn's baseline is never changed afterwards.
+- Carry forward, per file the previous turn changed and you neither applied nor discarded: your file still equals the previous baseline → the agent's version is carried into the new turn; your file equals the agent's version → already applied; otherwise → dropped, and the reply says which files and why. Never merged.
+- Event `editor_snapshot`: files, bytes, milliseconds, carried, dropped. The panel warns before sending when the folder has more than 2,000 files (measured on this PC: a full copy of 1,000 files ≈ 1.5 s, 5,000 files ≈ 26 s; two copies per turn).
+- Files the agent creates in ignored paths (e.g. `coverage/`) are not offered for Apply.
+- Editor chats take no per-step checkpoints (each re-hashes the whole copy); "Compare from here" is unavailable for them until M19.
+
+**D. Review and Apply (the contract)**
+- Changes list: added / modified / deleted, "from an earlier turn" (carried), binary. Click → `vscode.diff` of your file ↔ the agent's version (read-only virtual document). For a conflict: two diffs, "Agent's change" (baseline ↔ agent) and "Your change" (baseline ↔ yours).
+- Apply (all or selected), per file, comparing against the turn's frozen baseline (line endings ignored when comparing):
+  - Modified text file: the live editor text (unsaved text included) or the disk file equals the baseline → goes into ONE text-only `WorkspaceEdit` (VS Code applies text-only edits all-or-nothing; Ctrl+Z offers to undo the whole Apply). Equals the agent's version → "already applied". Anything else → **conflict: not touched**.
+  - Added file: path doesn't exist → created in its own separate edit; same content exists → already applied; different content → conflict.
+  - Deleted file: unchanged since the baseline and not open with unsaved changes → deleted in its own separate edit; otherwise conflict.
+  - Binary or non-UTF-8 file: listed, never applied (path to the agent's copy shown).
+  - Order: the text batch first (if it fails, nothing changed and Apply stops), then creates and deletes one by one, each reported.
+  - Files that were saved before Apply are saved after it; files with unsaved changes stay unsaved.
+  - No automatic merge and no conflict markers, ever (Auto Save would write them to disk).
+- Discard (file or all): removed from the list and not carried into the next turn.
+
+**E. What was tested vs what you have**
+- When the run's final checks execute, the worker records the tested fingerprint (path → sha256 of every file in the workspace at that moment) with the check results.
+- Badge: "Not tested (no checks ran)", "Checks passed / failed on the agent's version", and after Apply: "Your saved files match what was tested" or "Your files differ from what was tested in N files: …". Unsaved editors are named and not counted ("save to include them").
+- **Re-run checks on my files**: a check-only turn in the same chat (no model, $0): a frozen snapshot of your saved files → the checks Runback detects (today: Node `npm test`) in Docker → Passed / Failed / Not run, with its own fingerprint. No checks found → "Not tested", never "passed".
+
+**F. Progress and status**
+- While a reply runs the panel polls a new light endpoint every 700 ms (events after a sequence number, status, model, cost, heartbeat age, start time; no diffing), shows the steps as they happen and an elapsed timer ("Waiting for <model>… 14 s").
+- No worker heartbeat for 10 s (the engine's own stale threshold) → "The worker may have stopped" with Stop and Retry.
+- Status bar: connection, model + why Auto chose it (tooltip), this turn's cost and the chat total, Docker available or not.
+
+**Engine additions.** Schema v19 (`editor_chats` (root, folder), `editor_discards`, `runs.editor_snapshot`, `runs.check_only`, tested fingerprint in the run's report); routes under `/api/editor/*`: create chat, list chats for a folder, folder info (file count, size), changes, file content (baseline / agent), discard, progress, compare folder with the tested fingerprint (dirty-buffer hashes sent by the extension), re-run checks. Mock model `mock-editor-v1` (scripted, $0): edits the file named in the message, optionally slowly so a test can edit at the same time, then runs `npm test` if present.
+
+**Not in M17:** incremental sync with frozen baselines (M18), live push + word-by-word streaming (M18), Compare from here / retry on a stronger model / second opinion / apply by hunk in the editor (M19), locks in the editor + checkpoint timeline (M20), quick fixes, terminal chip, automatic engine start, packaging (M21), three-way merge, multi-root workspaces, Remote/WSL, hosted mode.
+
+**Acceptance**
+1. Connection: right token → Connected; wrong or missing token on `/api/editor/*` → 401; foreign Host → 403; foreign Origin → 403; web app unchanged; Start Runback opens a terminal.
+2. Snapshot: a follow-up sees your saved edits made since the previous turn (also while queued); git-ignored files are not copied; timing event recorded; >2,000-file warning shown.
+3. Carry forward: unapplied agent change in A + your edit in B → the next turn has both; your edit in A → the agent's A change dropped and reported.
+4. Clean Apply: all text files changed in one edit; one undo restores them all; previously saved files saved.
+5. **Key test:** while the agent works on `app.js`, edit `app.js` and leave it unsaved; press Apply all → your unsaved text is untouched and the file shows as a conflict with both diffs; the other files are applied; the badge names exactly what was tested and how your files differ.
+6. Same as 5 with Auto Save (afterDelay) on: the agent's text never reaches that file on disk.
+7. New/deleted files applied separately; existing path or edited file → conflict, untouched.
+8. Binary file listed, not applied.
+9. Full Apply → "match what was tested"; partial Apply → "differ in N files" → Re-run checks → result with its own fingerprint; a project without detectable checks → "Not tested".
+10. Progress within 0.7 s; elapsed timer; worker killed (`rs`) → warning within ~10 s; Stop works.
+11. Status bar shows model, reason, turn and chat cost, Docker state.
+12. No regressions: `npm run typecheck`, `npm test` (with Docker), `npm run e2e`.
+
+**Tests to run:** engine tests (vitest; real Docker for checks); pure extension logic (apply decisions, line endings, chips); VS Code integration tests with `@vscode/test-electron` (downloads a VS Code test build into the git-ignored `.vscode-test/`) for 4–8 including the unsaved buffer and Auto Save; a manual run in the Extension Development Host with `mock-editor-v1`, with screenshots. Anything that can't run is reported as not verified.
+
+**Result (2026-12-08).** All 12 acceptance checks verified (details and the exact commands in [VSCODE.md](VSCODE.md#tests) and PROJECT_STATUS.md). Acceptance 4 holds as written: in VS Code 1.149.1 one Ctrl+Z undid the whole two-file Apply, with no dialog. Not covered by an automated VS Code test: deleting a file (the rule is unit-tested), the >2,000-file warning in the panel, and the Auto reason in the status-bar tooltip.
+
+**Known limits to document:** practical up to ~2,000 files until M18; checks are Node-only; one folder; UTF-8 text only; needs a running Runback on this computer; other programs running as you can read `engine.json` (as they can read `.env`); no streaming yet.

@@ -23,6 +23,8 @@ import { ALWAYS_CATEGORIES, CATEGORY_LABELS, MEMORY_CATEGORIES, isCategory, load
 import { allEntries, bumpMemoryVersion, deleteEntry, editEntry, effectiveMemoryPrefs, getMemoryPrefs, insertEntry, logChange, resetMemory, setMemoryPrefs } from "../store/memory";
 import { undoMemoryChange } from "./memoryService";
 import { knownSecrets } from "./contextService";
+import { loopbackGuard, type GuardOptions } from "./security";
+import { compareTested, decideEditorApproval, discardChanges, editorChanges, editorChatView, EditorError, editorFile, editorProgress, folderInfo, listEditorChats, previewEditorRoute, requestRecheck, setEditorCommands, setEditorAutoApprove, startEditorChat } from "./editorService";
 import { billingFor } from "../connections/billing";
 import { catalogWith, connectionForModel } from "../connections/catalog";
 import { OAuthFlows } from "../connections/oauth";
@@ -38,10 +40,16 @@ export interface AppOptions {
   env?: NodeJS.ProcessEnv;
   /** Milestone 16: set (with the reason) when the operator turned memory off (hosted). */
   memoryDisabled?: string;
+  /**
+   * Milestone 17: browser checks on every /api request (loopback Host and Origin) and the token for
+   * the VS Code extension's /api/editor/* routes. Without it those routes don't exist (hosted, tests).
+   */
+  guard?: GuardOptions;
 }
 
 export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: string, options: AppOptions = {}): express.Express {
   const app = express();
+  if (options.guard) app.use(loopbackGuard(options.guard));
   app.post(["/api/runs", "/api/runs/:id/messages"], express.json({ limit: "7mb" }));
   app.use(express.json({ limit: "1mb" }));
   const connections = new ConnectionStore(db, paths.dataDir, options.env);
@@ -525,6 +533,55 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     if (!getRun(db, req.params.id)) return res.status(404).json({ error: "Run not found" });
     res.json({ result: requestCancel(db, req.params.id) });
   });
+
+  // ---- VS Code extension (Milestone 17); token-protected by the guard ----
+  if (options.guard) {
+    const editorRoute = (handler: (req: express.Request, res: express.Response) => unknown) => (req: express.Request, res: express.Response) => {
+      try {
+        const out = handler(req, res);
+        if (out !== undefined && !res.headersSent) res.json(out);
+      } catch (err) {
+        const status = err instanceof EditorError ? err.status : 400;
+        res.status(status).json({ error: (err as Error).message });
+      }
+    };
+    app.get("/api/editor/ping", editorRoute(() => ({ ok: true, dataDir: paths.dataDir })));
+    app.get("/api/editor/folder-info", editorRoute((req) => folderInfo(paths, req.query.folder)));
+    app.get("/api/editor/chats", editorRoute((req) => listEditorChats(db, req.query.folder)));
+    app.post("/api/editor/route-preview", editorRoute((req) => previewEditorRoute(db, paths, req.body ?? {})));
+    app.post("/api/editor/chats", editorRoute((req, res) => {
+      const r = startEditorChat(db, paths, req.body ?? {});
+      res.status(201).json(r);
+    }));
+    app.get("/api/editor/chats/:id", editorRoute((req) => editorChatView(db, req.params.id)));
+    app.post("/api/editor/chats/:id/messages", editorRoute((req, res) => {
+      const view = editorChatView(db, req.params.id);
+      const r = postMessage(db, paths, view.latestId, req.body?.message, req.body?.modelId);
+      res.status(r.queued ? 202 : 201).json(r);
+    }));
+    app.get("/api/editor/runs/:id/progress", editorRoute((req) => editorProgress(db, req.params.id, Number(req.query.afterSeq ?? 0) || 0)));
+    app.post("/api/editor/runs/:id/approvals/:approvalId", editorRoute((req) => decideEditorApproval(db, req.params.id, Number(req.params.approvalId), req.body?.decision)));
+    app.post("/api/editor/runs/:id/cancel", editorRoute((req) => {
+      if (!getRun(db, req.params.id)) throw new EditorError("Run not found.", 404);
+      return { result: requestCancel(db, req.params.id) };
+    }));
+    app.post("/api/editor/runs/:id/retry", editorRoute((req) => {
+      retryRun(db, req.params.id, paths);
+      return { ok: true };
+    }));
+    app.get("/api/editor/chats/:id/changes", editorRoute((req) => editorChanges(db, paths, req.params.id)));
+    app.get("/api/editor/runs/:id/file", editorRoute((req, res) => {
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.send(editorFile(db, req.params.id, req.query.path, req.query.side));
+    }));
+    app.post("/api/editor/chats/:id/discard", editorRoute((req) => discardChanges(db, req.params.id, req.body?.paths)));
+    app.post("/api/editor/chats/:id/compare-tested", editorRoute((req) => compareTested(db, paths, req.params.id, req.body?.overrides)));
+    app.post("/api/editor/chats/:id/commands", editorRoute((req) => setEditorCommands(db, req.params.id, req.body?.commands)));
+    app.post("/api/editor/chats/:id/auto-approve", editorRoute((req) => setEditorAutoApprove(db, req.params.id, req.body?.autoApprove)));
+    app.post("/api/editor/chats/:id/recheck", editorRoute((req, res) => {
+      res.status(202).json(requestRecheck(db, paths, req.params.id));
+    }));
+  }
 
   // ---- Compare from here (Milestone 6) ----
   app.get("/api/runs/:id/checkpoints", (req, res) => {

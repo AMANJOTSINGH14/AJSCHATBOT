@@ -4,6 +4,7 @@ import type { Sandbox } from "../sandbox/docker";
 import { SandboxUnavailableError } from "../sandbox/docker";
 import { normaliseRelPath } from "./paths";
 import { copyTree, hashFile, walkFiles } from "./workspace";
+import { missingProgramOrSpawn } from "./missingProgram";
 
 // Task-specific verification. Checks are RUN, never inferred from a model's
 // claim. Four kinds of evidence are kept apart:
@@ -80,6 +81,25 @@ export interface VerifyInput {
   readOnlyPaths?: string[];
 }
 
+/** One check command's outcome: it ran (ok or not), or it couldn't run here. */
+type CheckRun = { unavailable: string; output?: string } | { ok: boolean; timedOut: boolean; output: string; exitCode: number | null };
+
+/**
+ * A check that failed only because a program it needs (a compiler, a runtime) isn't where the check
+ * ran — e.g. agent-written tests that start `rustc` in Runback's Node-only check sandbox. That says
+ * nothing about the code, so the check is "not run" (never "failed", never "passed").
+ */
+function couldNotRun(r: { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }): { unavailable: string; output: string } | undefined {
+  if (r.exitCode === 0 || r.timedOut) return undefined;
+  const output = tail(`${r.stdout}\n${r.stderr}`);
+  const program = missingProgramOrSpawn(`${r.stdout}\n${r.stderr}`);
+  if (!program) return undefined;
+  return {
+    unavailable: `Couldn't run here: these checks need "${program}", which Runback's check sandbox doesn't have. This is not a failure of the code; see the agent's own runs of the tests above.`,
+    output,
+  };
+}
+
 export async function runVerification(input: VerifyInput): Promise<CheckResult[]> {
   const before = detectTestSetup(input.baseline);
   const after = detectTestSetup(input.workspace);
@@ -87,12 +107,12 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
   const newTests = after.testFiles.filter((f) => !baselineTests.has(f));
   const checks: CheckResult[] = [];
 
-  const run = async (argv: string[], dir: string) => {
+  const run = async (argv: string[], dir: string): Promise<CheckRun> => {
     try {
       const r = await input.sandbox.runCommand(argv, { workspace: dir, timeoutMs: input.timeoutMs, network: false, signal: input.signal, readOnlyPaths: input.readOnlyPaths });
-      return { ok: r.exitCode === 0 && !r.timedOut, timedOut: r.timedOut, output: tail(`${r.stdout}\n${r.stderr}`), exitCode: r.exitCode };
+      return couldNotRun(r) ?? { ok: r.exitCode === 0 && !r.timedOut, timedOut: r.timedOut, output: tail(`${r.stdout}\n${r.stderr}`), exitCode: r.exitCode };
     } catch (err) {
-      if (err instanceof SandboxUnavailableError) return { unavailable: err.message };
+      if (err instanceof SandboxUnavailableError) return { unavailable: `Sandbox unavailable: ${err.message}` };
       throw err;
     }
   };
@@ -104,7 +124,7 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
     const r = await run(argv, input.workspace);
     let status: CheckStatus;
     let detail: string;
-    if ("unavailable" in r) [status, detail] = ["not_run", `Sandbox unavailable: ${r.unavailable}`];
+    if ("unavailable" in r) [status, detail] = ["not_run", r.unavailable];
     else if (r.ok) [status, detail] = ["passed", combined ? "Passed (this runner can't separate them, so agent-written tests ran too)." : `All ${before.testFiles.length} pre-existing test file(s) pass.`];
     else {
       const base = await run(argv, input.baseline);
@@ -128,7 +148,7 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
       command: argv.join(" "),
       expected: "pass",
       status: "unavailable" in r ? "not_run" : r.ok ? "passed" : "failed",
-      detail: "unavailable" in r ? `Sandbox unavailable: ${r.unavailable}` : r.ok ? "Passed." : r.timedOut ? "Timed out." : `Failed (exit ${r.exitCode}).`,
+      detail: "unavailable" in r ? r.unavailable : r.ok ? "Passed." : r.timedOut ? "Timed out." : `Failed (exit ${r.exitCode}).`,
       output: "output" in r ? r.output : undefined,
     });
 
@@ -151,7 +171,7 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
         status: "unavailable" in b ? "not_run" : b.ok ? "failed" : "passed",
         detail:
           "unavailable" in b
-            ? `Sandbox unavailable: ${b.unavailable}`
+            ? b.unavailable
             : b.ok
               ? "The new tests ALSO pass on the original code, so they don't demonstrate the change."
               : "They fail on the original code, as they should.",
@@ -178,7 +198,7 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
     const argv = ["npm", "run", script];
     const r = await run(argv, input.workspace);
     let status: CheckStatus = "unavailable" in r ? "not_run" : r.ok ? "passed" : "failed";
-    let detail = "unavailable" in r ? `Sandbox unavailable: ${r.unavailable}` : r.ok ? "Passed." : `Failed (exit ${r.exitCode}).`;
+    let detail = "unavailable" in r ? r.unavailable : r.ok ? "Passed." : `Failed (exit ${r.exitCode}).`;
     if (status === "failed") {
       const base = await run(argv, input.baseline);
       if (!("unavailable" in base) && !base.ok) [status, detail] = ["preexisting_failure", "Also fails on the original code."];
@@ -186,6 +206,45 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
     checks.push({ id: `script_${script}`, kind: "independent", label: `Project script "${script}" succeeds`, command: argv.join(" "), expected: "pass", status, detail, output: "output" in r ? r.output : undefined });
   }
 
+  return checks;
+}
+
+/**
+ * Milestone 17, "Re-run checks on my files": the project's own checks on ONE folder (a snapshot of
+ * your saved files). No comparison with an original: each check simply passes, fails or can't run.
+ * Same commands as the regular verification (tests, then build/typecheck/lint scripts).
+ */
+export async function runProjectChecks(input: { dir: string; sandbox: Sandbox; timeoutMs: number; signal?: AbortSignal }): Promise<CheckResult[]> {
+  const setup = detectTestSetup(input.dir);
+  const checks: CheckResult[] = [];
+  const run = async (argv: string[]): Promise<CheckRun> => {
+    try {
+      const r = await input.sandbox.runCommand(argv, { workspace: input.dir, timeoutMs: input.timeoutMs, network: false, signal: input.signal });
+      return couldNotRun(r) ?? { ok: r.exitCode === 0 && !r.timedOut, timedOut: r.timedOut, output: tail(`${r.stdout}\n${r.stderr}`), exitCode: r.exitCode };
+    } catch (err) {
+      if (err instanceof SandboxUnavailableError) return { unavailable: `Sandbox unavailable: ${err.message}` };
+      throw err;
+    }
+  };
+  const push = (id: string, label: string, argv: string[], r: Awaited<ReturnType<typeof run>>) =>
+    checks.push({
+      id,
+      kind: "existing",
+      label,
+      command: argv.join(" "),
+      expected: "pass",
+      status: "unavailable" in r ? "not_run" : r.ok ? "passed" : "failed",
+      detail: "unavailable" in r ? r.unavailable : r.ok ? "Passed." : r.timedOut ? "Timed out." : `Failed (exit ${r.exitCode}).`,
+      output: "output" in r ? r.output : undefined,
+    });
+  if (setup.runner && (setup.testFiles.length || setup.runner === "npm-test")) {
+    const argv = setup.runner === "node-test" && setup.testFiles.length ? ["node", "--test", ...setup.testFiles] : ["npm", "test"];
+    push("project_tests", "Your project's tests pass", argv, await run(argv));
+  }
+  for (const script of setup.extraScripts) {
+    const argv = ["npm", "run", script];
+    push(`script_${script}`, `Project script "${script}" succeeds`, argv, await run(argv));
+  }
   return checks;
 }
 

@@ -12,3 +12,6 @@ coverage/
 
 # Internal working notes (kept locally, not published)
 PROJECT_STATUS.md
+
+# VS Code extension test builds (Milestone 17)
+.vscode-test/

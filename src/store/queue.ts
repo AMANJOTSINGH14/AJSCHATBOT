@@ -51,11 +51,16 @@ export function workerStatus(db: Db): WorkerInfo {
 
 // ---------- Job queue --------------------------------------------------------
 
-/** Atomically claim the oldest queued run for this worker. */
-export function claimNextRun(db: Db, workerId: string, pid: number): RunRow | undefined {
+/**
+ * Atomically claim the oldest queued run for this worker. `editorRuns: false` (the hosted service,
+ * which shares the local data folder as its operator database) never takes a VS Code chat's run:
+ * those need the local worker (the folder's snapshot, and commands on this computer if chosen).
+ */
+export function claimNextRun(db: Db, workerId: string, pid: number, opts: { editorRuns?: boolean } = {}): RunRow | undefined {
+  const onlyNonEditor = opts.editorRuns === false ? " AND editor_folder IS NULL" : "";
   return db
     .transaction(() => {
-      const row = db.prepare(`SELECT id FROM runs WHERE status = 'queued' ORDER BY created_at LIMIT 1`).get() as { id: string } | undefined;
+      const row = db.prepare(`SELECT id FROM runs WHERE status = 'queued'${onlyNonEditor} ORDER BY created_at LIMIT 1`).get() as { id: string } | undefined;
       if (!row) return undefined;
       const res = db
         .prepare(

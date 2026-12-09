@@ -102,6 +102,38 @@ export function isFileWrite(name: string): boolean {
   return MUTATING_TOOLS.has(name);
 }
 
+/**
+ * Offered only when the run's command runner is a real shell (this computer / the reply's Docker
+ * container, VS Code chats): run_command can start a program that keeps running, and
+ * command_output reads or stops it.
+ */
+export const BACKGROUND_PARAM = {
+  type: "string" as const,
+  description: "'true' for a program that keeps running (a web server, a watcher): returns after its first output and keeps it running. Omit otherwise.",
+};
+
+export const COMMAND_OUTPUT_TOOL: ToolSpec = {
+  name: "command_output",
+  description: "Output and state of a program started with run_command background 'true' (by its id, e.g. 'bg_1'); stop 'true' stops it (and what it started).",
+  parameters: {
+    type: "object",
+    properties: {
+      id: { type: "string", description: "The background program's id, e.g. 'bg_1'." },
+      stop: { type: "string", description: "'true' to stop it." },
+    },
+    required: ["id"],
+  },
+};
+
+/** run_command with the background option (shell runners only). */
+export function withBackground(spec: ToolSpec): ToolSpec {
+  return { ...spec, parameters: { ...spec.parameters, properties: { ...spec.parameters.properties, background: BACKGROUND_PARAM } } };
+}
+
 export function findToolSpec(name: string): ToolSpec | undefined {
+  // Argument checking accepts the background option everywhere; the executor refuses it when the
+  // runner can't keep a program running (the locked sandbox).
+  if (name === "run_command") return withBackground(TOOL_SPECS.find((t) => t.name === name)!);
+  if (name === COMMAND_OUTPUT_TOOL.name) return COMMAND_OUTPUT_TOOL;
   return TOOL_SPECS.find((t) => t.name === name);
 }
