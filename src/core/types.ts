@@ -85,6 +85,12 @@ export interface ModelResponse {
 
 export interface CallOptions {
   signal?: AbortSignal;
+  /**
+   * Milestone 18: called with each piece of the reply's text as it arrives, for adapters that
+   * stream (OpenAI, Anthropic, the scripted mocks). Others return the whole reply at once and
+   * never call it. The returned ModelResponse is still the complete, authoritative reply.
+   */
+  onText?: (delta: string) => void;
 }
 
 /**

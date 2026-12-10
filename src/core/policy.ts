@@ -46,6 +46,12 @@ export interface RunSettings {
    * set by the token-protected editor routes and read fresh by the worker while it waits.
    */
   autoApprove?: boolean;
+  /**
+   * Milestone 24, VS Code chats only, like `commands`: a new project started from the website. Each
+   * finished turn is saved into the chat's folder on this computer (never over a file changed there
+   * since the turn started). Never read from a request; set by the link command and kept by follow-ups.
+   */
+  saveToFolder?: boolean;
 }
 
 export const DEFAULT_SETTINGS: RunSettings = {

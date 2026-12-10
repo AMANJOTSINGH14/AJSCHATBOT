@@ -41,20 +41,23 @@ A normal AI chat gives you an answer and asks you to trust it. AJS is built for 
 
 ### 1. Start a chat and pick what it works on
 
-The new-chat screen defaults to **Just chat**. In one place you can pick the model, attach an image or PDF, import an earlier conversation, or switch to a project. Before anything is sent, AJS shows **which model will answer, which connection pays for it, and the worst-case cost of the first call**.
+**Chat and Code.** Two buttons at the top of the sidebar switch between two spaces, like Claude's. **Chat** (`/`) is for plain conversations. **Code** (`/code`, so it can stay open in its own tab) is for everything that works on files: sample projects, local folders, new projects and your VS Code chats, with the Agent picker (Auto / One agent / Team) and Benchmarks.
+
+A new chat in Chat is **Just chat**. In one place you can pick the model, attach an image or PDF, import an earlier conversation, or switch to a project. Before anything is sent, AJS shows **which model will answer, which connection pays for it, and the worst-case cost of the first call**.
 
 <p><img src="docs/screenshots/01-new-chat.png" alt="New chat screen" width="49%"> <img src="docs/screenshots/03-route-details.png" alt="Route preview showing model, connection, billing and estimated first-call cost" width="49%"></p>
 
-**What should this chat work on?** (Settings → Project & model)
+**What should this chat work on?** Chat is always **Just chat**. In Code, the message box has **Runs on** (the computer, with its state, e.g. *This computer · ready* or *LAPTOP · offline since 12:40*) and one **Folder** choice:
 
-| Choice | What the agent gets | Where the result goes |
+| Folder | What the agent gets | Where the result goes |
 |---|---|---|
-| **Just chat** | The conversation, plus any attached file | A reply. No tools, no sandbox. |
-| **Sample project** | A copy of a bundled practice project | Proposed changes and a downloadable patch |
-| **Local folder / repository** | A snapshot of your folder (uncommitted changes included; `.git` and `node_modules` skipped) | A diff and a `.patch`. Your folder is never modified. |
-| **Empty folder** | A brand-new project | Each reply's files are saved into the folder you chose. Files you edit yourself are never overwritten. |
+| **Just chat** (the Chat space) | The conversation, plus any attached file | A reply. No tools, no sandbox. |
+| **A folder from the list** (that computer's folders) | A copy of its saved files | Your own folders: review and **Apply in VS Code** there. Folders in the computer's projects folder: each reply's files are saved into it. |
+| **New folder…** | A new, empty folder in the computer's projects folder | Each reply's files are saved into it. Files you edit yourself are never overwritten. |
+| **Upload folder…** | A folder or a .zip from the device you're on, sent to that computer (up to 50 MB and 5,000 files; `node_modules`, `.git` and `.env` are left out) | Saved into the computer's projects folder, then each reply's files too. The same name again uses the folder that's there: nothing is uploaded or overwritten. |
+| **Try the demo** | A copy of a bundled sample project | Proposed changes and a downloadable patch |
 
-<p><img src="docs/screenshots/06-settings-project-model.png" alt="Settings: project and model defaults" width="49%"> <img src="docs/screenshots/19-empty-folder-review-toggle.png" alt="Empty folder project with a required save folder and the Review before saving toggle" width="49%"></p>
+Send is off, with the reason, when the computer is off, isn't linked, or isn't running Runback.
 
 ### 2. Many models, your keys, your ChatGPT plan
 
@@ -103,7 +106,7 @@ In this real run, ChatGPT fixed the duplicate-alert bug and said "all tests pass
 
 ### 6. Team mode: planner → coder ∥ test writer → reviewer → one repair
 
-For bigger tasks, AJS can run a small team on the same model. A planner splits the work; a coder and a test writer work in parallel on separate copies; a reviewer checks the merged result; and at most one repair round fixes what the reviewer found. Each role's calls and tokens are shown.
+For bigger tasks, AJS can run a small team on the same model. Pick it with **Agent: Team** in Code or in VS Code (Auto decides for you; in VS Code, where you approve each command, Auto means one agent). A planner splits the work; a coder and a test writer work in parallel on separate copies; a reviewer checks the merged result; and at most one repair round fixes what the reviewer found. Each role's calls and tokens are shown.
 
 <p><img src="docs/screenshots/31-team-verification.png" alt="Team run verification: roles, calls, tokens, independent checks, reviewer request and repair round" width="70%"></p>
 
@@ -183,9 +186,21 @@ The bundled batch shown uses scripted demo models ($0). Paid benchmark runs need
 
 ---
 
-### 13. In progress: Runback in VS Code
+### 13. Runback in VS Code
 
-A VS Code extension for multi-model coding chat in your editor. More details soon.
+A sidebar chat about the folder you have open. The agent works on a frozen copy of your saved files. You review its changes in VS Code's diff view and apply them, all at once, file by file or block by block. Apply never overwrites edits you made meanwhile.
+
+- **Fix with Runback** in the Quick Fix menu (the lightbulb) on any error or warning. On Auto, it runs on the cheapest light model.
+- **Context chips**: your selection, the open file, problems, Git changes and the last terminal command (attached by default after a failure).
+- **Locks**: right-click a file or folder and the agent can't change it. A 🔒 badge shows in the Explorer.
+- **Timeline**: compare with any message's checkpoint, rewind files, or branch a new chat from a message.
+- **Other models**: try another model on a turn, retry on a stronger one, or ask for a second opinion.
+- **Starts by itself**: when Runback isn't running, the extension starts it in the background and stops it when the window closes.
+- **Agent picker**: Auto, One agent or Team, for new chats and the next message of an open one.
+- **On the web too**: the web app's Code space lists your VS Code chats by folder. Open one to see its progress, approvals and diffs, and continue it from the browser; the top right shows the computer and its state. A task started in the browser appears in VS Code's panel too. Apply stays in VS Code.
+- **Link to Runback web**: link this computer to a hosted AJS account with a one-time code. That account's Code then shows **Your computers**, each one **online** or **offline since …**, with its VS Code chats copied (secrets removed). While the computer is on, you can send a follow-up, approve or stop from any browser, phone included. You can also start a new Code task there: **Runs on** shows the computer and the folder before Send, the folder is one the computer offers or a new project it creates, and the chat then appears in this panel for Apply. The computer does all the work with its own models and keys. You can also link it **View only**.
+
+Install: `npm run ext:package`, then `code --install-extension vscode-extension/runback-0.1.0.vsix`. The guide is [docs/VSCODE.md](docs/VSCODE.md).
 
 ## Share it: hosted accounts and admin
 
@@ -195,9 +210,9 @@ Run AJS once and let friends or teammates use it from their browser:
 - **Private workspaces**: each person has their own database and chats. Nobody sees anyone else's.
 - **Your connections, never your keys**: people use the models you connected (including your ChatGPT plan), and they see connections read-only.
 - **You are the admin**: per person, set a **daily USD limit**, **requests per minute**, and **which models** they may use (a dropdown of every model). You can also block an account. The **Usage by model** column shows each person's requests per model, today and for the last 7 days.
-- **Their projects stay on their computer**: a person's *Empty folder* project is written into a folder they pick in their browser. AJS keeps only a working copy, and files they edit themselves are never overwritten. Browsers without folder access get a `.zip`.
+- **Code runs on their own computer**: anyone can link their own computer's Runback (in VS Code: **Runback: Link to Runback web**). Every Code task they start, in VS Code or on the website (from a phone too), then runs on that computer, with its own models and keys, never with your connections. Code shows **Runs on: <computer>** and the folder before Send. A new project is created and saved on that computer. Your server only runs their Just chat.
 
-<p><img src="docs/screenshots/70-hosted-sign-in.png" alt="Hosted sign-in page" width="32%"> <img src="docs/screenshots/73-hosted-person-chat.png" alt="A signed-in person chatting with a ChatGPT model through the admin's connection" width="32%"> <img src="docs/screenshots/75-hosted-person-empty-folder.png" alt="A person's Empty-folder project: choose a folder on your computer or download a zip" width="32%"></p>
+<p><img src="docs/screenshots/70-hosted-sign-in.png" alt="Hosted sign-in page" width="48%"> <img src="docs/screenshots/73-hosted-person-chat.png" alt="A signed-in person chatting with a ChatGPT model through the admin's connection" width="48%"></p>
 <p><img src="docs/screenshots/78-admin-limits-saved.png" alt="Admin page: per-person daily limit, requests per minute, models dropdown (5 of 21) and usage by model" width="64%"> <img src="docs/screenshots/79-hosted-person-models.png" alt="The person's model picker now shows only the 5 models the admin allowed" width="32%"></p>
 
 On the left, the admin gives `person@example.com` $1/day, 10 requests/minute and 5 of the 21 models, and sees their real `gpt-6.2-sol` request. On the right, that person's model picker now offers exactly those 5 models.
@@ -326,7 +341,8 @@ OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organi
 | `npm test` | Vitest suite: worker recovery, comparisons, rules, attachments, change review, portable context, hosted accounts and isolation, browser folder sync, Docker-backed checks |
 | `npm run typecheck` / `npm run check` | Type check (app + VS Code extension) / type check + all tests |
 | `npm run e2e` | Ten checks against the real launcher, including killing and restarting the worker, protected paths after a context reset, and both comparison modes ($0) |
-| `npm run ext:build` / `npm run ext:test` | Build the VS Code extension / run it in a real VS Code against a real server + worker (14 tests, $0; downloads VS Code into `.vscode-test/`) |
+| `npm run ext:build` / `npm run ext:test` | Build the VS Code extension / run it in a real VS Code against a real server + worker (22 tests, $0; downloads VS Code into `.vscode-test/`) |
+| `npm run ext:package` / `npm run ext:test:packaged` | Build `vscode-extension/runback-0.1.0.vsix` / install it into a throwaway VS Code profile and check that it starts Runback by itself ($0) |
 | `npm run eval` | Key-free benchmark; writes a report under `.data/evals/` |
 | `npm run test:live` | Opt-in live provider calls using `.env` keys (may cost money) |
 | `npm run server` / `npm run worker` / `npm run sandbox:pull` | Run the services separately / pull the sandbox image |
@@ -334,8 +350,19 @@ OpenAI API-key and Claude adapters, PDF payloads, Gemini OAuth and Claude organi
 
 ## Changelog
 
+### In progress: the VS Code extension
+- **Works today:** install the .vsix, link the computer with a one-time code (**Runback: Link to Runback web**), see its VS Code chats in the browser and send it tasks from any browser. The computer the website runs on can be linked too.
+- **Next:** sign in from VS Code (the panel locked until linked); **Use this version** that also applies; chat rules only from what you type, not from attached files; VS Code chats first in the Code list, with clean titles; Apply from the browser when VS Code has no unsaved edits; a self-contained .vsix that needs no repository and can use the website's models within the admin's limits.
+
+### 2026-12-10
+- **Code from anywhere:** the message box has **Runs on** (each computer with its state) and one **Folder** choice: the computer's folders, **New folder…** or **Upload folder…** (a folder, files or a .zip, up to 50 MB; sent to that computer). The same folder name again uses the folder that's there. The top right shows the chat's computer instead of "Sandbox ready". The message box's controls wrap instead of overlapping, and a chat's top bar stays on one line.
+- **Less disk for VS Code chats:** a finished turn that is no longer in use keeps only the files the agent changed. Its other files share that turn's starting version (hard links), so 10 turns of a project take about 4 times its size instead of 12.
+- **Code runs on your own computer:** a Code task started on the website, from a phone too, runs on the linked computer you choose (**Runs on**), in a folder it offers or as a new project saved there. Your server no longer runs people's Code tasks.
+- **Link your computer:** every hosted account can link its own computers. Their VS Code chats are copied to Code with secrets removed, with an online / offline sign, and you can continue them from the browser while the computer is on (or link View only).
+- **Chat | Code:** the web app has two spaces. Code (`/code`) holds projects and your VS Code chats, with the connection signs and the Agent picker (Auto / One agent / Team), also in VS Code.
+- **Runback in VS Code:** a sidebar chat with safe Apply, faster snapshots and live replies, other models on a turn, locks and a checkpoint timeline, Fix with Runback, a terminal chip, automatic start, and a .vsix package.
+
 ### 2026-12-08
-- **In progress:** Runback in VS Code.
 - **Memory across chats:** preferences and project decisions, editable in Settings → Memory, with Undo under each reply and Incognito chats.
 - **Past-chat search:** local full-text search finds earlier chats, and replaced notes answer "where did I use to live?"-style questions.
 - **Low cost:** memory is fixed per chat (prompt caching keeps working); learning uses one small-model call, only when a message is about you.

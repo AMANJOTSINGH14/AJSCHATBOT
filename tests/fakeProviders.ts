@@ -9,7 +9,12 @@ export interface RecordedRequest {
   rawBody: string;
 }
 
-export type Reply = { status?: number; json: unknown } | Error;
+export type Reply = { status?: number; json: unknown } | { sse: string } | Error;
+
+/** One Server-Sent Events body from (event name, data) pairs, as the providers stream them. */
+export function sseBody(events: Array<[string, unknown]>): string {
+  return events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+}
 
 export class FakeHttp {
   readonly requests: RecordedRequest[] = [];
@@ -29,6 +34,7 @@ export class FakeHttp {
     this.requests.push(req);
     const r = this.queue.shift() ?? this.fallback?.(req) ?? { status: 500, json: { error: { message: "no reply queued" } } };
     if (r instanceof Error) throw r;
+    if ("sse" in r) return new Response(r.sse, { status: 200, headers: { "content-type": "text/event-stream" } });
     return new Response(JSON.stringify(r.json), { status: r.status ?? 200, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
 
@@ -96,4 +102,38 @@ export const oaiReasoning = (enc: string) => ({ type: "reasoning", id: `rs_${enc
 
 export function openaiError(status: number, message = "error") {
   return { status, json: { error: { message, type: "invalid_request_error", code: null } } };
+}
+
+// ---- Milestone 18: the same replies, streamed ---------------------------------
+
+/** Anthropic Messages streaming: text blocks arrive as the given pieces, tool_use input as one JSON delta. */
+export function anthropicStream(blocks: Array<{ text: string[] } | { tool: { id: string; name: string; input: unknown } }>, opts: { input?: number; output?: number; stop?: string } = {}): { sse: string } {
+  const events: Array<[string, unknown]> = [
+    ["message_start", { type: "message_start", message: { id: "msg_stream", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: opts.input ?? 1000, output_tokens: 1 } } }],
+  ];
+  blocks.forEach((b, index) => {
+    if ("text" in b) {
+      events.push(["content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } }]);
+      for (const piece of b.text) events.push(["content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: piece } }]);
+    } else {
+      events.push(["content_block_start", { type: "content_block_start", index, content_block: { type: "tool_use", id: b.tool.id, name: b.tool.name, input: {} } }]);
+      events.push(["content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(b.tool.input) } }]);
+    }
+    events.push(["content_block_stop", { type: "content_block_stop", index }]);
+  });
+  const stop = opts.stop ?? (blocks.some((b) => "tool" in b) ? "tool_use" : "end_turn");
+  events.push(["message_delta", { type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: opts.output ?? 100 } }]);
+  events.push(["message_stop", { type: "message_stop" }]);
+  return { sse: sseBody(events) };
+}
+
+/** OpenAI Responses streaming: output_text deltas, then response.completed with the full response. */
+export function openaiStream(pieces: string[], extraOutput: unknown[] = []): { sse: string } {
+  const text = pieces.join("");
+  const full = openaiResponse([...(text ? [oaiMessage(text)] : []), ...extraOutput]).json as Record<string, unknown>;
+  let n = 0;
+  const events: Array<[string, unknown]> = [["response.created", { type: "response.created", sequence_number: n++, response: { ...full, status: "in_progress", output: [] } }]];
+  for (const delta of pieces) events.push(["response.output_text.delta", { type: "response.output_text.delta", sequence_number: n++, item_id: "msg_1", output_index: 0, content_index: 0, delta, logprobs: [] }]);
+  events.push(["response.completed", { type: "response.completed", sequence_number: n++, response: full }]);
+  return { sse: sseBody(events) };
 }

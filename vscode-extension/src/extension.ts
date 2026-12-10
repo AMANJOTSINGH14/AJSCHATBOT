@@ -22,6 +22,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<Runbac
     vscode.commands.registerCommand("runback.newChat", () => controller.newChat()),
     vscode.commands.registerCommand("runback.applyAll", () => controller.apply()),
     vscode.commands.registerCommand("runback.recheck", () => controller.recheck()),
+    // Milestone 20: from the Explorer (one or several selected), the editor tab, the panel or the palette.
+    vscode.commands.registerCommand("runback.lock", (uri?: vscode.Uri | string, uris?: vscode.Uri[]) => controller.lock(uris && uris.length > 1 ? uris : uri)),
+    vscode.commands.registerCommand("runback.unlock", (uri?: vscode.Uri | string) => controller.unlock(uri)),
+    // Milestone 21: run by the "Fix with Runback" quick fix (the lightbulb on an error or warning).
+    vscode.commands.registerCommand("runback.fixProblem", (uri?: vscode.Uri, diagnostic?: vscode.Diagnostic) => controller.fixProblem(uri, diagnostic)),
+    // Milestone 23: see and continue this computer's VS Code chats on a Runback website.
+    vscode.commands.registerCommand("runback.linkWeb", (args?: { address?: string; code?: string; mode?: "continue" | "view" }) => controller.linkWeb(args)),
+    vscode.commands.registerCommand("runback.unlinkWeb", (confirm?: boolean) => controller.unlinkWeb(confirm !== false)),
   );
   await controller.connect();
   return { controller };

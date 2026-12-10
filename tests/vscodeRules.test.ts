@@ -122,3 +122,47 @@ describe("finding Runback", () => {
     expect(readEngineFile(other)).toBeNull();
   });
 });
+
+// ---- Milestone 19: Apply part of a file (hunks) ----
+import { applyHunks, describeHunk, hunksOf } from "../vscode-extension/src/hunks";
+
+describe("Apply part of a file: hunks", () => {
+  const base = "a\nb\nc\nd\ne\nf\ng\n";
+  const agent = "a\nB\nc\nd\ne2\ne3\nf\ng\nh\n";
+
+  it("splits the change into blocks with the turn's line numbers", () => {
+    const h = hunksOf(base, agent);
+    expect(h.map((x) => [x.index, x.line, x.removed, x.added])).toEqual([
+      [0, 2, ["b\n"], ["B\n"]],
+      [1, 5, ["e\n"], ["e2\n", "e3\n"]],
+      [2, 8, [], ["h\n"]],
+    ]);
+    expect(describeHunk(h[1]).label).toBe("Change lines 5–5 (−1 +2)");
+    expect(describeHunk(h[2]).label).toBe("Add before line 8 (−0 +1)");
+  });
+
+  it("applies exactly the chosen blocks: none = the turn's version, all = the agent's", () => {
+    expect(applyHunks(base, agent, [])).toBe(base);
+    expect(applyHunks(base, agent, [0, 1, 2])).toBe(agent);
+    expect(applyHunks(base, agent, [1])).toBe("a\nb\nc\nd\ne2\ne3\nf\ng\n");
+    expect(applyHunks(base, agent, [0, 2])).toBe("a\nB\nc\nd\ne\nf\ng\nh\n");
+  });
+
+  it("works on CRLF files (compared as LF) and without a final newline", () => {
+    const b = "one\r\ntwo\r\nkeep\r\nthree";
+    const a = "one\r\nTWO\r\nkeep\r\nthree\r\nfour";
+    const h = hunksOf(b, a);
+    expect(h).toHaveLength(2);
+    // The last line had no newline; the agent added one and a new line after it (one block).
+    expect(h[1]).toMatchObject({ line: 4, removed: ["three"], added: ["three\n", "four"] });
+    expect(applyHunks(b, a, [0])).toBe("one\nTWO\nkeep\nthree");
+    expect(applyHunks(b, a, [1])).toBe("one\ntwo\nkeep\nthree\nfour");
+    expect(applyHunks(b, a, [0, 1])).toBe("one\nTWO\nkeep\nthree\nfour");
+  });
+
+  it("deleted blocks and an empty base", () => {
+    expect(applyHunks("x\ny\nz\n", "x\nz\n", [0])).toBe("x\nz\n");
+    expect(applyHunks("", "new\n", [0])).toBe("new\n");
+    expect(hunksOf("same\n", "same\r\n")).toEqual([]);
+  });
+});

@@ -1,3 +1,4 @@
+import "./threadpool"; // first: sizes Node's thread pool before anything uses it
 import { exitWhenParentDies } from "../cli/parentWatch";
 import { appPaths } from "../config";
 import { loadDotEnv } from "../env";

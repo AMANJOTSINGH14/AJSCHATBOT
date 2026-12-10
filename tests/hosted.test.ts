@@ -8,6 +8,7 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { appPaths } from "../src/config";
 import { openDb } from "../src/store/db";
+import { enqueueRun } from "../src/server/runService";
 import { beginSession, currentUser, googleVerifier, openAccounts, type Identity } from "../src/hosted/accounts";
 import { hostedService, type HostedOptions } from "../src/hosted/service";
 import { usageMeter, worstCaseMicros } from "../src/hosted/usage";
@@ -378,6 +379,16 @@ describe("hosted accounts", () => {
     expect((await request("/api/runs", friend, "POST", { task: "Friend's private chat", source: { kind: "chat" }, modelId: "openai/gpt-oss-20b", dataPolicy: { allowedProviders: ["groq"] } })).status).toBe(201);
     const adminChats = await (await request("/api/chats", admin)).json();
     expect(JSON.stringify(adminChats)).not.toContain("Friend's private chat");
+    // Milestone 22: /code is the same page (the Code space). Its status route is the admin's alone
+    // (the operator's data = this computer's VS Code chats); people don't get it until Milestone 23.
+    const codePage = await (await request("/code", friend)).text();
+    expect(codePage).toContain("window.runbackAccount=");
+    expect((await request("/code")).status).toBe(200); // signed out: the sign-in page
+    const status = await request("/api/code/status", admin);
+    expect(status.status).toBe(200);
+    // The hosted worker never runs VS Code chats, so it doesn't count as this computer's Runback.
+    expect((await status.json()).runback.online).toBe(false);
+    expect((await request("/api/code/status", friend)).status).toBe(404);
   });
   it("by default a new person gets the same models as the admin; the admin page shows how many and can take some away", async () => {
     const dir = fixture();
@@ -398,7 +409,7 @@ describe("hosted accounts", () => {
     expect((await (await request("/api/config", friend)).json()).allowedModels).toEqual([everything[0]]);
     expect(await (await request("/admin", admin)).text()).toContain(`1 of ${everything.length} models`);
   });
-  it("people's Empty-folder projects belong in a folder on THEIR computer: a typed path is refused; their browser gets each reply's files and sends the folder back", async () => {
+  it("Milestone 24: people's Code tasks run on their own computer: the website refuses project tasks and follow-ups on older project chats; Just chat still runs here", async () => {
     const dir = fixture();
     const { request } = await serve(dir, { clientId: undefined });
     const signup = async (email: string) => {
@@ -407,40 +418,43 @@ describe("hosted accounts", () => {
       const acc = JSON.parse((await (await request("/", { cookie, id: "" })).text()).match(/window\.runbackAccount=(.*?);<\/script>/)![1]);
       return { cookie, id: acc.id as string };
     };
-    await signup("owner@example.com");
+    const admin = await signup("owner@example.com");
     const friend = await signup("friend@example.com");
     const task = { task: "Create a file named Venky with some text.", modelId: "mock-chat-v1" };
-    // A path typed on their computer can't be reached from the server: refused with the reason (nothing created on the server).
-    const typed = await request("/api/runs", friend, "POST", { ...task, source: { kind: "empty", outputDir: "C:\\Users\\raman\\OneDrive\\Documents\\1" } });
-    expect(typed.status).toBe(400);
-    expect((await typed.json()).error).toMatch(/on your computer, which AJS can't reach.*Choose a folder on your computer/);
-    expect(fs.existsSync(path.join(dir, "hosted", "projects", friend.id, "1"))).toBe(false);
-    // A folder picked in their browser ("1"): AJS keeps only a working copy, named after it.
-    const first = await request("/api/runs", friend, "POST", { ...task, source: { kind: "empty", localFolder: "1" } });
-    expect(first.status).toBe(201);
-    const runId = (await first.json()).runId;
-    const run = (await (await request("/api/runs/" + runId, friend)).json()).run;
-    expect(run.output_dir).toBe(path.join(dir, "hosted", "projects", friend.id, "1"));
-    // Their browser fetches a reply's files (with the hashes to save them safely) and can get a .zip.
-    fs.writeFileSync(path.join(run.workspace, "Venky.txt"), "Hello, Venky!\n");
-    const files = await (await request(`/api/runs/${runId}/turn-files`, friend)).json();
-    expect(files).toMatchObject({ tooLarge: false, files: [{ path: "Venky.txt", change: "added", baseSha256: null, data: Buffer.from("Hello, Venky!\n").toString("base64") }] });
-    const zip = await request(`/api/runs/${runId}/project.zip?account=${friend.id}`, { ...friend, id: "" });
-    expect(zip.status).toBe(200);
-    expect(Buffer.from(await zip.arrayBuffer()).subarray(0, 2).toString()).toBe("PK");
-    // Before a follow-up their browser sends the folder as it is on their computer (their own edits included).
-    const sent = await request(`/api/runs/${runId}/folder-snapshot`, friend, "POST", { files: [{ path: "Venky.txt", data: Buffer.from("Hello, Venky! (edited by me)\n").toString("base64") }, { path: "notes/todo.md", data: Buffer.from("- next\n").toString("base64") }] });
-    expect(sent.status).toBe(200);
-    expect(fs.readFileSync(path.join(run.output_dir, "Venky.txt"), "utf8")).toBe("Hello, Venky! (edited by me)\n");
-    expect(fs.readFileSync(path.join(run.output_dir, "notes", "todo.md"), "utf8")).toBe("- next\n");
-    for (const bad of ["../escape.txt", "C:/Windows/x.txt", "/etc/passwd", ".git/config"]) {
-      expect((await request(`/api/runs/${runId}/folder-snapshot`, friend, "POST", { files: [{ path: bad, data: "eA==" }] })).status).toBe(400);
+    // Every kind of project: a folder picked in their browser, a download, a typed path, a sample, a folder on the server.
+    for (const source of [{ kind: "empty", localFolder: "1" }, { kind: "empty", downloadOnly: true }, { kind: "empty", outputDir: "C:\\Users\\raman\\1" }, { kind: "fixture", name: "hello-service" }, { kind: "path", path: dir }]) {
+      for (const route of ["/api/runs", "/api/route/preview"]) {
+        const r = await request(route, friend, "POST", { ...task, source });
+        expect(r.status, `${route} ${source.kind}`).toBe(400);
+        expect((await r.json()).error).toMatch(/Code tasks run on your own computer now.*Link a computer/);
+      }
     }
-    expect(fs.existsSync(path.join(dir, "hosted", "projects", friend.id, "escape.txt"))).toBe(false);
-    // Download only (other browsers): a project with a .zip after each reply.
-    expect((await request("/api/runs", friend, "POST", { ...task, source: { kind: "empty", downloadOnly: true } })).status).toBe(201);
-    // Local folder stays the admin's only.
-    expect((await request("/api/runs", friend, "POST", { ...task, source: { kind: "path", path: dir } })).status).toBe(400);
+    expect(fs.existsSync(path.join(dir, "hosted", "projects"))).toBe(false); // nothing was made for them on the server
+    // Just chat still runs on the website.
+    const chat = await request("/api/runs", friend, "POST", { task: "Hello there", source: { kind: "chat" }, modelId: "mock-chat-v1" });
+    expect(chat.status).toBe(201);
+    const chatId = (await chat.json()).runId;
+    await expect.poll(async () => ((await (await request("/api/runs/" + chatId, friend)).json()) as any).run.status, { timeout: 15_000 }).toBe("succeeded");
+    expect((await request(`/api/runs/${chatId}/messages`, friend, "POST", { message: "And again?" })).status).toBe(201);
+    // An older project chat of theirs (it ran on the server before Milestone 24): readable, but it can't continue here.
+    const wsPaths = appPaths(path.join(dir, "hosted", "workspaces", friend.id));
+    const wsDb = openDb(wsPaths.dbFile);
+    let oldId = "";
+    try {
+      oldId = enqueueRun(wsDb, wsPaths, { task: "Fix the bug", source: { kind: "fixture", name: "hello-service" }, modelId: "mock-chat-v1" }).runId;
+    } finally {
+      wsDb.close();
+    }
+    expect((await request("/api/runs/" + oldId, friend)).status).toBe(200);
+    for (const action of ["messages", "retry", "switch-model"]) {
+      const r = await request(`/api/runs/${oldId}/${action}`, friend, "POST", { message: "continue", modelId: "mock-chat-v1" });
+      expect(r.status, action).toBe(400);
+      expect((await r.json()).error).toMatch(/Code tasks run on your own computer now/);
+    }
+    // Their browser no longer sends folders to the server.
+    expect((await request(`/api/runs/${oldId}/folder-snapshot`, friend, "POST", { files: [] })).status).toBe(404);
+    // The admin's Code is unchanged: projects on this computer still run.
+    expect((await request("/api/route/preview", admin, "POST", { ...task, source: { kind: "fixture", name: "hello-service" } })).status).toBe(200);
   });
   it("the admin page shows each person's requests per model, today and per day for the last 7 days", async () => {
     const dir = fixture();

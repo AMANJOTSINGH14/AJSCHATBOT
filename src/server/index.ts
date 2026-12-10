@@ -6,6 +6,7 @@ import { appPaths, repoRoot } from "../config";
 import { loadDotEnv } from "../env";
 import { DockerSandbox } from "../sandbox/docker";
 import { openDb } from "../store/db";
+import { LinkClient } from "../link/client";
 import { createApp } from "./app";
 import { newToken } from "./security";
 
@@ -17,7 +18,10 @@ const port = Number(process.env.PORT ?? 5317);
 const db = openDb(paths.dbFile);
 // Milestone 17: a fresh token per start; the VS Code extension reads it from <data dir>/engine.json.
 const token = newToken();
-const app = createApp(db, paths, new DockerSandbox(), path.join(repoRoot, "dist", "web"), { guard: { token } });
+// Milestone 23: the link to a Runback website (resumed from <data dir>/link.json if this computer is linked).
+const link = new LinkClient({ db, paths, log: (line) => console.log(line) });
+const app = createApp(db, paths, new DockerSandbox(), path.join(repoRoot, "dist", "web"), { guard: { token }, link });
+link.start();
 const engineFile = path.join(paths.dataDir, "engine.json");
 
 exitWhenParentDies();

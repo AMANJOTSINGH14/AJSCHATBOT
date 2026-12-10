@@ -24,7 +24,15 @@ import { allEntries, bumpMemoryVersion, deleteEntry, editEntry, effectiveMemoryP
 import { undoMemoryChange } from "./memoryService";
 import { knownSecrets } from "./contextService";
 import { loopbackGuard, type GuardOptions } from "./security";
-import { compareTested, decideEditorApproval, discardChanges, editorChanges, editorChatView, EditorError, editorFile, editorProgress, folderInfo, listEditorChats, previewEditorRoute, requestRecheck, setEditorCommands, setEditorAutoApprove, startEditorChat } from "./editorService";
+import { streamEditorRun } from "./editorStream";
+import { adoptAlternative, alternativeChanges, editorOptions, escalateEditor, requestSecondOpinion, startAlternative } from "./editorOptions";
+import { branchFrom, checkpointSince, editorCheckpoints, editorContextStatus, editorLocks, lockEditorPath, unlockEditorPath } from "./editorTimeline";
+import { compareTested, decideEditorApproval, discardChanges, editorChanges, editorChatView, EditorError, editorFile, editorProgress, folderInfo, listEditorChats, previewEditorRoute, requestRecheck, setEditorAgent, setEditorCommands, setEditorAutoApprove, startEditorChat } from "./editorService";
+import { codeChatChanges, codeStatus, recordPresence } from "./codeService";
+import type { LinkClient } from "../link/client";
+import { startCodeTask } from "../link/commands";
+import { defaultProjectsDir, offeredFolders } from "../link/folders";
+import { UPLOAD_LIMITS, UploadStore } from "../link/uploads";
 import { billingFor } from "../connections/billing";
 import { catalogWith, connectionForModel } from "../connections/catalog";
 import { OAuthFlows } from "../connections/oauth";
@@ -45,12 +53,20 @@ export interface AppOptions {
    * the VS Code extension's /api/editor/* routes. Without it those routes don't exist (hosted, tests).
    */
   guard?: GuardOptions;
+  /** Milestone 18: timings of the editor's live stream (tests shorten them). */
+  editorStream?: { pollMs?: number; heartbeatMs?: number };
+  /** Milestone 23: this computer's link to a Runback website (the local server only). */
+  link?: LinkClient;
+  /** Milestone 26: where Code's New folder and Upload folder put folders on this computer (default: RUNBACK_PROJECTS_DIR or ~/Runback Projects). */
+  projectsDir?: string;
 }
 
 export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: string, options: AppOptions = {}): express.Express {
   const app = express();
   if (options.guard) app.use(loopbackGuard(options.guard));
   app.post(["/api/runs", "/api/runs/:id/messages"], express.json({ limit: "7mb" }));
+  // Milestone 26: an uploaded folder arrives in parts of up to 6 MB (base64 in JSON).
+  app.post("/api/code/uploads/:id/files", express.json({ limit: "10mb" }));
   app.use(express.json({ limit: "1mb" }));
   const connections = new ConnectionStore(db, paths.dataDir, options.env);
   const oauth = new OAuthFlows({ store: connections, fetch: options.authFetch, env: options.env });
@@ -206,6 +222,47 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
   });
 
   app.get("/api/chats", (_req, res) => res.json(listChats(db)));
+  // Milestone 22: the web app's Code space. This computer's Runback (the worker that runs VS Code chats),
+  // the folders VS Code has open, and a VS Code chat's changes with their diffs (Apply stays in VS Code).
+  app.get("/api/code/status", (_req, res) => res.json(codeStatus(db)));
+  app.get("/api/code/chats/:id/changes", (req, res) => {
+    try {
+      res.json(codeChatChanges(db, paths, req.params.id));
+    } catch (err) {
+      res.status(err instanceof EditorError ? err.status : 400).json({ error: (err as Error).message });
+    }
+  });
+  // Milestone 26: a Code task on THIS computer from the browser, like one on a linked computer: a folder
+  // it offers, a new folder, or an uploaded one (in its projects folder; a name that's already there is
+  // that folder, and nothing is uploaded, made or overwritten). It's a VS Code chat, so VS Code shows it too.
+  const projectsDir = options.projectsDir ?? defaultProjectsDir();
+  const localUploads = new UploadStore(path.join(paths.dataDir, "uploads"));
+  const codeRoute = (handler: (req: express.Request) => unknown, status = 200) => async (req: express.Request, res: express.Response) => {
+    try {
+      res.status(status).json(await handler(req));
+    } catch (err) {
+      res.status(err instanceof EditorError ? err.status : 400).json({ error: (err as Error).message });
+    }
+  };
+  app.get("/api/code/folders", codeRoute(() => ({ folders: offeredFolders(db, projectsDir), projectsDir: path.resolve(projectsDir), limits: UPLOAD_LIMITS })));
+  app.post("/api/code/uploads", codeRoute((req) => ({ id: localUploads.create("local", String(req.body?.name ?? "").trim()).id, limits: UPLOAD_LIMITS }), 201));
+  app.post("/api/code/uploads/:id/files", codeRoute((req) => {
+    const meta = localUploads.add(req.params.id, "local", req.body?.files);
+    return { files: meta.files, bytes: meta.bytes };
+  }));
+  app.delete("/api/code/uploads/:id", codeRoute((req) => (localUploads.remove(req.params.id), { ok: true })));
+  app.post("/api/code/tasks", codeRoute(async (req) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    try {
+      return await startCodeTask(db, paths, projectsDir, body, async (id) => {
+        const meta = localUploads.get(id, "local");
+        if (!meta) throw new EditorError("That upload isn't here (it expired or was used). Choose the folder again.", 404);
+        return { parts: meta.parts, read: (n) => localUploads.part(id, n) };
+      });
+    } finally {
+      localUploads.remove(body.uploadId); // written into the folder, or not needed: either way it goes
+    }
+  }, 201));
   app.post("/api/runs/:id/messages", (req, res) => {
     try {
       // Sent now if the latest reply is finished; otherwise queued until it is.
@@ -537,12 +594,22 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
   // ---- VS Code extension (Milestone 17); token-protected by the guard ----
   if (options.guard) {
     const editorRoute = (handler: (req: express.Request, res: express.Response) => unknown) => (req: express.Request, res: express.Response) => {
-      try {
-        const out = handler(req, res);
-        if (out !== undefined && !res.headersSent) res.json(out);
-      } catch (err) {
+      const fail = (err: unknown) => {
+        if (res.headersSent) return;
         const status = err instanceof EditorError ? err.status : 400;
         res.status(status).json({ error: (err as Error).message });
+      };
+      try {
+        const out = handler(req, res);
+        if (out instanceof Promise) {
+          out.then((v) => {
+            if (v !== undefined && !res.headersSent) res.json(v);
+          }, fail);
+          return;
+        }
+        if (out !== undefined && !res.headersSent) res.json(out);
+      } catch (err) {
+        fail(err);
       }
     };
     app.get("/api/editor/ping", editorRoute(() => ({ ok: true, dataDir: paths.dataDir })));
@@ -560,6 +627,7 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
       res.status(r.queued ? 202 : 201).json(r);
     }));
     app.get("/api/editor/runs/:id/progress", editorRoute((req) => editorProgress(db, req.params.id, Number(req.query.afterSeq ?? 0) || 0)));
+    app.get("/api/editor/runs/:id/stream", editorRoute((req, res) => streamEditorRun(db, req, res, options.editorStream)));
     app.post("/api/editor/runs/:id/approvals/:approvalId", editorRoute((req) => decideEditorApproval(db, req.params.id, Number(req.params.approvalId), req.body?.decision)));
     app.post("/api/editor/runs/:id/cancel", editorRoute((req) => {
       if (!getRun(db, req.params.id)) throw new EditorError("Run not found.", 404);
@@ -578,9 +646,40 @@ export function createApp(db: Db, paths: AppPaths, sandbox: Sandbox, webDir?: st
     app.post("/api/editor/chats/:id/compare-tested", editorRoute((req) => compareTested(db, paths, req.params.id, req.body?.overrides)));
     app.post("/api/editor/chats/:id/commands", editorRoute((req) => setEditorCommands(db, req.params.id, req.body?.commands)));
     app.post("/api/editor/chats/:id/auto-approve", editorRoute((req) => setEditorAutoApprove(db, req.params.id, req.body?.autoApprove)));
+    // Milestone 22: the Agent picker, and "VS Code is open on this folder" (from the extension's heartbeat).
+    app.post("/api/editor/chats/:id/agent", editorRoute((req) => setEditorAgent(db, req.params.id, req.body?.orchestration)));
+    app.post("/api/editor/presence", editorRoute((req) => recordPresence(db, req.body?.folder)));
+    // Milestone 23: Runback: Link to Runback web / Unlink (the token stays in this process and link.json).
+    app.get("/api/editor/link", editorRoute(() => options.link?.status() ?? { linked: false, available: false }));
+    app.post("/api/editor/link", editorRoute(async (req) => {
+      if (!options.link) throw new EditorError("Linking is only available in Runback's own server.", 400);
+      return options.link.connect(req.body ?? {});
+    }));
+    app.delete("/api/editor/link", editorRoute(async () => options.link ? options.link.disconnect() : { linked: false }));
     app.post("/api/editor/chats/:id/recheck", editorRoute((req, res) => {
       res.status(202).json(requestRecheck(db, paths, req.params.id));
     }));
+    // Milestone 19: other models' tries of a turn, retry on a stronger model, second opinion.
+    app.get("/api/editor/chats/:id/options", editorRoute((req) => editorOptions(db, paths, req.params.id)));
+    app.post("/api/editor/chats/:id/alternatives", editorRoute((req, res) => {
+      res.status(202).json(startAlternative(db, paths, req.params.id, req.body ?? {}));
+    }));
+    app.get("/api/editor/chats/:id/alternatives/:runId/changes", editorRoute((req) => alternativeChanges(db, paths, req.params.id, req.params.runId)));
+    app.post("/api/editor/chats/:id/adopt", editorRoute((req) => adoptAlternative(db, req.params.id, req.body?.runId ?? null)));
+    app.post("/api/editor/chats/:id/escalate", editorRoute((req, res) => {
+      res.status(202).json(escalateEditor(db, paths, req.params.id, req.body?.approved));
+    }));
+    app.post("/api/editor/chats/:id/second-opinion", editorRoute((req, res) => {
+      res.status(202).json(requestSecondOpinion(db, paths, req.params.id, req.body ?? {}));
+    }));
+    // Milestone 20: locks you can see, the checkpoint timeline, rewind (done by the extension) and branching.
+    app.get("/api/editor/locks", editorRoute((req) => editorLocks(db, req.query.folder)));
+    app.post("/api/editor/locks", editorRoute((req) => lockEditorPath(db, req.body ?? {})));
+    app.post("/api/editor/locks/remove", editorRoute((req) => unlockEditorPath(db, req.body ?? {})));
+    app.get("/api/editor/chats/:id/checkpoints", editorRoute((req) => editorCheckpoints(db, req.params.id)));
+    app.get("/api/editor/runs/:id/since", editorRoute((req) => checkpointSince(db, paths, req.params.id)));
+    app.post("/api/editor/chats/:id/branch", editorRoute((req) => branchFrom(db, paths, req.params.id, req.body?.turnId)));
+    app.get("/api/editor/context/:id", editorRoute((req) => editorContextStatus(db, req.params.id)));
   }
 
   // ---- Compare from here (Milestone 6) ----

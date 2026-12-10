@@ -128,7 +128,8 @@ export function prepareTurnMemory(db: Db, paths: AppPaths, runId: string, opts: 
   const before = turnMemoryOf(run);
   const info: TurnMemory = { ...before, project, notes: before.notes ?? [] };
   delete info.off;
-  if (!info.explicitDone) Object.assign(info, applyExplicit(db, paths, run, root, project), { explicitDone: true });
+  // An alternative of a turn (Milestone 19) repeats a message whose "remember / forget" was already applied.
+  if (!info.explicitDone) Object.assign(info, run.alternative_of ? {} : applyExplicit(db, paths, run, root, project), { explicitDone: true });
 
   const entries = activeEntries(db, "user");
   const projectEntries = project ? activeEntries(db, projectScope(project)) : [];
@@ -283,6 +284,8 @@ export async function learnFromTurn(db: Db, paths: AppPaths, runId: string, deps
     return extract;
   };
   if (info.extract?.state === "done" || info.extract?.state === "skipped") return info.extract;
+  // Milestone 19: the original turn already learned from this same message (no second call).
+  if (run.alternative_of) return finish({ state: "skipped", reason: "an alternative of a turn: its message was already handled" }, true);
   const prefs = effectiveMemoryPrefs(db, cfg);
   if (!prefs.autoSave) return finish({ state: "skipped", reason: "automatic saving is off (Settings → Memory)" }, true);
   const gate = shouldExtract(run.task);

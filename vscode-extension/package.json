@@ -7,7 +7,7 @@
   "private": true,
   "license": "UNLICENSED",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.93.0"
   },
   "categories": [
     "Other"
@@ -55,6 +55,28 @@
       {
         "command": "runback.recheck",
         "title": "Runback: Re-run checks on my files"
+      },
+      {
+        "command": "runback.lock",
+        "title": "Runback: Lock for the agent",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "runback.unlock",
+        "title": "Runback: Unlock for the agent",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "runback.fixProblem",
+        "title": "Runback: Fix this problem with Runback"
+      },
+      {
+        "command": "runback.linkWeb",
+        "title": "Runback: Link to Runback web"
+      },
+      {
+        "command": "runback.unlinkWeb",
+        "title": "Runback: Unlink from Runback web"
       }
     ],
     "configuration": {
@@ -70,6 +92,11 @@
           "default": "",
           "description": "Runback's data folder, if you moved it with HANDOFF_LAB_DATA_DIR. Empty: <enginePath>/.data."
         },
+        "runback.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start Runback in the background (server and worker, with Node.js from PATH) when the panel finds none running and knows Runback's folder. Runback started this way stops when this window closes; one you started yourself is never stopped."
+        },
         "runback.runCommands": {
           "type": "string",
           "enum": [
@@ -83,12 +110,64 @@
           ],
           "description": "Where the agent's commands run in new chats. You can also switch it in the chat panel."
         },
+        "runback.agent": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "direct",
+            "team"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "Runback decides. With commands on your computer or in Docker this is one agent, because two agents would ask you twice for the same commands.",
+            "One agent does the whole task.",
+            "A planner, a coder and a test writer in parallel, a reviewer, and at most one repair. More model calls; you may be asked about commands by two agents."
+          ],
+          "description": "Agent: who works on new chats (Auto, one agent, or a team). You can also switch it in the chat panel; the web app's Code space has the same picker."
+        },
         "runback.autoApprove": {
           "type": "boolean",
           "default": false,
           "description": "Approve: Auto. The agent runs every command and action without asking you (installs included), in new chats. You can also switch it in the chat panel."
+        },
+        "runback.projectsFolder": {
+          "type": "string",
+          "default": "",
+          "description": "Where new projects started from Runback web (Code → New project) are created on this computer. Empty: a folder named \"Runback Projects\" in your home folder. The website can also start chats in the folders inside it. Used when Runback starts by itself; restart Runback after changing it."
         }
       }
+    },
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "runback.lock",
+          "group": "7_runback@1",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "runback.unlock",
+          "group": "7_runback@2",
+          "when": "resourceScheme == file"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "runback.lock",
+          "group": "7_runback@1",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "runback.unlock",
+          "group": "7_runback@2",
+          "when": "resourceScheme == file"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "runback.fixProblem",
+          "when": "false"
+        }
+      ]
     }
   }
 }

@@ -25,7 +25,8 @@ export interface Constraint {
   id: string;
   /** Exact original wording, unchanged. */
   text: string;
-  source: "task" | "rules";
+  /** "lock": a file or folder locked for the agent in VS Code (Milestone 20), added fresh to every turn. */
+  source: "task" | "rules" | "lock";
   /** no_write: no file at these paths may be created, changed or deleted. */
   kind: "no_write" | "advisory";
   /** Normalised paths; directories end with "/". */
@@ -173,6 +174,36 @@ export function buildLedger(task: string, rules: string, workspaceRoot: string |
   return out;
 }
 
+/**
+ * Milestone 20: the folder's locks as enforced rules, numbered after the rest of the ledger. They are
+ * not copied from turn to turn (see rulesToCarry): every turn gets the folder's locks as they are then.
+ */
+export function lockConstraints(lockPaths: string[], startIndex: number): Constraint[] {
+  return lockPaths.map((p, i) => {
+    const what = p.endsWith("/") ? `anything under ${p}` : p;
+    return {
+      id: `K${startIndex + i + 1}`,
+      text: `Locked in VS Code: do not change ${p}.`,
+      source: "lock" as const,
+      kind: "no_write" as const,
+      paths: [p],
+      interpreted: `No change to ${what}: file tools are blocked there, commands see it read-only, and any change a command still makes is reverted. Reading is allowed.`,
+      enforcement: "enforced" as const,
+      notes: [],
+    };
+  });
+}
+
+/** The rules a follow-up turn carries over (one per line): everything from the messages and rules field, never locks. */
+export function rulesToCarry(ledger: Constraint[]): string {
+  return ledger.filter((c) => c.source !== "lock").map((c) => c.text).join("\n");
+}
+
+/** Does a path fall under this rule path? ("legacy/" covers legacy/a.js; case is ignored.) */
+export function pathCovered(rulePath: string, relPath: string): boolean {
+  return matches(rulePath, normaliseRelPath(relPath));
+}
+
 function bareFolderNames(sentence: string, workspaceRoot: string): string[] {
   const words: string[] = sentence.toLowerCase().match(/[a-z0-9_-]+/g) ?? [];
   try {
@@ -189,7 +220,7 @@ function bareFolderNames(sentence: string, workspaceRoot: string): string[] {
 export function ledgerPromptBlock(ledger: Constraint[]): string {
   if (!ledger.length) return "";
   const lines = ledger.map(
-    (c) => `- ${c.id} [${c.enforcement}] "${c.text}" (from the ${c.source === "task" ? "task" : "user's rules"})${c.kind === "no_write" ? ` → ${c.paths.join(", ")} must not be changed.` : ""}`,
+    (c) => `- ${c.id} [${c.enforcement}] "${c.text}" (from ${c.source === "task" ? "the task" : c.source === "lock" ? "a lock the user set in VS Code" : "the user's rules"})${c.kind === "no_write" ? ` → ${c.paths.join(", ")} must not be changed.` : ""}`,
   );
   return [
     "PINNED CONSTRAINTS (from the user, verbatim; kept across context resets). Enforced ones are checked by the harness: a blocked attempt is recorded and shown to the user.",

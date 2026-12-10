@@ -4,12 +4,15 @@ import { EscalateCard, parseRoute, RoutingSettings, routingEventLine, TierPill, 
 import { AttachmentPicker, attachmentPrompt, encodeAttachment, type DraftAttachment } from "./AttachmentPicker";
 import { supportsAttachments } from "../core/attachments";
 import { account, logout, restricted, signedOut } from "./hostedAccount";
-import { canPickFolder, folderPermission, isEmptyFolder, loadFolder, pickFolder, readFolder, saveFolder, writeTurnFiles, type FolderSaveResult, type TurnFile } from "./localFolders";
+import { folderPermission, loadFolder, writeTurnFiles, type FolderSaveResult, type TurnFile } from "./localFolders";
 import { BenchmarksView } from "./Benchmarks";
 import { ConnectionPausedCard, SettingsView } from "./Connections";
 import { contextWindowView, SOURCE_LABEL } from "./contextWindow";
 import { CompareDialog, CompareView } from "./Compare";
 import { IncognitoToggle, MemoryNote, MemorySettings, memoryPending, parseTurnMemory } from "./Memory";
+import { CodeSetup, LinkDialog, LinkedChatView, parseLinked, useLinkedComputers, YourComputers, type LinkedComputer } from "./Linked";
+import { AGENT_HELP, AgentChip, groupCodeChats, SpaceSwitch, spaceFromPath, spacePath, useCodeStatus, VsCodeChatPanel, type CodeStatus, type Space } from "./Code";
+import { CodeStart, DeviceState, linkedDevice, thisDevice, useThisComputerFolders, type Device } from "./CodeStart";
 
 // AJS UI (Milestone 3). All state lives on the server; closing this tab
 // does not affect running jobs. The selected run is kept in the URL hash.
@@ -63,7 +66,7 @@ interface Settings {
 interface Constraint {
   id: string;
   text: string;
-  source: "task" | "rules";
+  source: "task" | "rules" | "lock";
   kind: "no_write" | "advisory";
   paths: string[];
   interpreted: string;
@@ -148,6 +151,8 @@ export interface RunRow {
   rules: string | null;
   parent_run_id?: string | null;
   connection_id?: string | null;
+  /** Milestone 22: a VS Code chat's folder (its changes are applied in VS Code). */
+  editor_folder?: string | null;
   pause_kind?: string | null;
   comparison_id?: string | null;
   branch_label?: string | null;
@@ -217,6 +222,11 @@ interface ChatSummary {
   title: string;
   status: string;
   branch_label?: string;
+  /** Milestone 22: Chat (plain chats) or Code (everything that works on files). */
+  space?: Space;
+  source_kind?: string;
+  /** A VS Code chat's folder. */
+  editor_folder?: string | null;
 }
 interface RunDetail {
   turns: ChatTurn[];
@@ -330,6 +340,12 @@ export function App() {
   const [sidebar, setSidebar] = useState(() => window.innerWidth > 760);
   const [draftNumber, setDraftNumber] = useState(0);
   const [search, setSearch] = useState<string | null>(null);
+  // Milestone 22: Chat or Code. Code has its own address (/code), so it can stay open in its own tab.
+  const [space, setSpaceState] = useState<Space>(() => spaceFromPath());
+  const codeStatus = useCodeStatus(space === "code" && !(account && account.role !== "admin"));
+  // Milestone 23: computers linked to this account (the hosted website only).
+  const linked = useLinkedComputers(Boolean(account) && space === "code");
+  const [linkOpen, setLinkOpen] = useState(false);
   const refreshRuns = useCallback(() => api<ChatSummary[]>("/api/chats").then(setChats).catch(e => setError(e.message)), []);
   const refreshConfig = useCallback(() => api<Config>("/api/config").then(setConfig).catch(e => setError(e.message)), []);
   const selectedRef = useRef(selected);
@@ -358,13 +374,15 @@ export function App() {
     };
     window.addEventListener("hashchange", sync);
     window.addEventListener("focus", refreshConfig);
+    const syncSpace = () => setSpaceState(spaceFromPath());
+    window.addEventListener("popstate", syncSpace);
     refreshConfig();
     refreshRuns();
     const t = setInterval(() => {
       api<NonNullable<typeof status>>("/api/status").then(setStatus).catch(() => {});
       refreshRuns();
     }, 2000);
-    return () => { clearInterval(t); window.removeEventListener("hashchange", sync); window.removeEventListener("focus", refreshConfig); };
+    return () => { clearInterval(t); window.removeEventListener("hashchange", sync); window.removeEventListener("focus", refreshConfig); window.removeEventListener("popstate", syncSpace); };
   }, [refreshConfig, refreshRuns]);
 
   const loadDetail = useCallback(async (id: string) => {
@@ -377,7 +395,7 @@ export function App() {
 
   // Poll the selected run while it is active.
   useEffect(() => {
-    if (!selected || selected.startsWith("compare/") || selected === "benchmarks" || selected === "settings") return;
+    if (!selected || selected.startsWith("compare/") || selected.startsWith("linked/") || selected === "benchmarks" || selected === "settings") return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
     let memorySince = 0;
@@ -409,6 +427,53 @@ export function App() {
   const home = !selected || settingsPage;
   const current = detail?.run.id === selected ? detail : null;
   const started = (id: string) => { refreshRuns(); navigate(id); };
+  /** Switch between Chat and Code: that space's new-chat screen, at its own address. */
+  const switchSpace = (s: Space) => {
+    if (s !== space) history.pushState(null, "", spacePath(s));
+    setSpaceState(s);
+    setSearch(null);
+    setDraftNumber((n) => n + 1);
+    navigate(null);
+  };
+  // A chat opens in the space it belongs to (a link to a code chat opens Code).
+  const linkedSel = parseLinked(selected);
+  const openSpace: Space | null = benchmarks || comparisonId || linkedSel ? "code" : current ? (current.run.source_kind === "chat" ? "chat" : "code") : (chats.find((c) => c.id === selected)?.space ?? null);
+  useEffect(() => {
+    if (!openSpace || openSpace === space) return;
+    history.replaceState(null, "", spacePath(openSpace) + location.hash);
+    setSpaceState(openSpace);
+  }, [openSpace]);
+  const hostedPerson = Boolean(account && account.role !== "admin");
+  // Milestone 24/26: where a new Code task runs. People on the website: one of their linked computers (never
+  // this server). The admin and the local app: also "This computer". The choice is kept in this browser.
+  const [destChoice, setDestChoice] = useState<string>(() => { try { return localStorage.getItem("runback.codeDestination") ?? ""; } catch { return ""; } });
+  const thisFolders = useThisComputerFolders(space === "code" && !hostedPerson && home);
+  // This computer is ready when a worker that runs Code chats is running (in Chat: any worker).
+  const thisDev = hostedPerson ? null : thisDevice({ workerOnline: space === "code" ? (codeStatus ? codeStatus.runback.online : undefined) : worker?.online, sandboxAvailable: sandbox?.available, folders: thisFolders, models: config ? usableModels(config).map((m) => ({ id: m.id, label: m.label })) : [] });
+  const devices: Device[] = [...(thisDev ? [thisDev] : []), ...(account ? linked.computers.map(linkedDevice) : [])];
+  const dest = devices.some((d) => d.id === destChoice) ? destChoice : thisDev ? "this" : (devices.find((d) => !d.blocked) ?? devices[0])?.id ?? "";
+  const chooseDest = (v: string) => {
+    setDestChoice(v);
+    try { localStorage.setItem("runback.codeDestination", v); } catch { /* used for this page anyway */ }
+  };
+  const openStarted = (id: string) => (id.startsWith("linked/") ? navigate(id) : started(id));
+  const codeStart = (onDemo?: () => void) => <CodeStart devices={devices} deviceId={dest} onDevice={chooseDest} onOpen={openStarted} onDemo={restricted ? undefined : onDemo} onLink={account ? () => setLinkOpen(true) : undefined} />;
+  const codeHome = space !== "code" ? undefined
+    : hostedPerson && !linked.loaded ? () => <p className="loading">Loading your computers…</p>
+    : hostedPerson && !linked.computers.length ? () => <CodeSetup onLink={() => setLinkOpen(true)} />
+    : codeStart;
+  // Top right: the chat's computer and its state (Milestone 26, instead of "Sandbox ready").
+  const topDevice = space !== "code" ? thisDev
+    : linkedSel ? devices.find((d) => d.id === linkedSel.computerId) ?? null
+    : current || benchmarks || comparisonId ? thisDev
+    : devices.find((d) => d.id === dest) ?? null;
+  const spaceChats = chats.filter((c) => (c.space ?? "chat") === space && c.title.toLowerCase().includes((search ?? "").toLowerCase()));
+  const chatItem = (c: ChatSummary) => <div className="history-item" key={c.id}>
+    <button title={c.title} aria-current={inChat(c.id) ? "page" : undefined} onClick={() => navigate(c.id)}>
+      {c.branch_label && <small>{c.branch_label}</small>}<span>{c.title}</span>{["paused", "awaiting_approval"].includes(c.status) && <i className="needs-attention" title={c.status} />}
+    </button>
+    <button className="icon-button delete-chat" title="Delete this chat permanently" aria-label={`Delete chat: ${c.title}`} onClick={() => deleteChat(c.id, c.title)}><Icon name="trash" /></button>
+  </div>;
   /** True when `id` is the open chat or one of its turns (the sidebar lists each chat's latest turn). */
   const inChat = (id: string) => id === selected || Boolean(current?.turns.some((t) => t.id === id) && current.turns.some((t) => t.id === selected));
   const deleteChat = async (id: string, label: string) => {
@@ -420,7 +485,16 @@ export function App() {
       refreshRuns();
     } catch (e) { setError((e as Error).message); }
   };
-  const title = comparisonId ? "Comparison" : benchmarks ? "Benchmarks" : home ? "New chat" : current?.turns[0]?.message ?? "Conversation";
+  /** Milestone 23: unlink a computer from this account (its copied chats are deleted here; nothing changes on it). */
+  const unlinkComputer = async (c: LinkedComputer) => {
+    if (!window.confirm(`Unlink ${c.name}?\n\nThis website deletes its copy of that computer's chats. The chats on the computer stay. Link it again any time.`)) return;
+    try {
+      await api(`/api/link/computers/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+      if (linkedSel?.computerId === c.id) navigate(null);
+      linked.reload();
+    } catch (e) { setError((e as Error).message); }
+  };
+  const title = comparisonId ? "Comparison" : benchmarks ? "Benchmarks" : home ? "New chat" : linkedSel ? (linkedSel.folder ? "New chat on your computer" : linked.computers.find((c) => c.id === linkedSel.computerId)?.chats.find((c) => c.chatId === linkedSel.chatId)?.title ?? "Your computer") : current?.turns[0]?.message ?? "Conversation";
 
   // ---- Portable chat context (Milestone 12) ----
   const [pendingImport, setPendingImportState] = useState<PendingImport | null>(readPendingImport);
@@ -472,21 +546,23 @@ export function App() {
     {sidebar && <>
       <button className="nav-scrim" aria-label="Close sidebar" onClick={() => setSidebar(false)} />
       <aside className="rail" aria-label="Workspace sidebar">
-        <div className="brand"><Mark /><strong>AJS</strong><button className="icon-button" title="Close sidebar" aria-label="Collapse sidebar" onClick={() => setSidebar(false)}><Icon name="panel" /></button></div>
+        <div className="brand"><button className="icon-button" title="Close sidebar" aria-label="Collapse sidebar" onClick={() => setSidebar(false)}><Icon name="panel" /></button><Mark /><strong>AJS</strong><SpaceSwitch space={space} onSwitch={switchSpace} /></div>
         <nav className="rail-nav">
           <button className="new-chat" onClick={() => { setDraftNumber(n => n + 1); navigate(null); }}><Icon name="newChat" />New chat</button>
           <button onClick={() => setSearch(search === null ? "" : null)} aria-expanded={search !== null}><Icon name="search" />Search chats</button>
-          {!restricted && <button aria-current={benchmarks ? "page" : undefined} onClick={() => navigate("benchmarks")}><Icon name="chart" />Benchmarks</button>}
+          {!restricted && space === "code" && <button aria-current={benchmarks ? "page" : undefined} onClick={() => navigate("benchmarks")}><Icon name="chart" />Benchmarks</button>}
         </nav>
-        <section className="history"><h2>Recent chats</h2>
+        <section className="history"><h2>{space === "code" ? "Code" : "Recent chats"}</h2>
           {search !== null && <input type="search" aria-label="Search recent chats" autoFocus placeholder="Search chats…" value={search} onChange={e => setSearch(e.target.value)} />}
-          <div className="history-items">{chats.filter(c => c.title.toLowerCase().includes((search ?? "").toLowerCase())).map(c => <div className="history-item" key={c.id}>
-            <button title={c.title} aria-current={inChat(c.id) ? "page" : undefined} onClick={() => navigate(c.id)}>
-              {c.branch_label && <small>{c.branch_label}</small>}<span>{c.title}</span>{["paused", "awaiting_approval"].includes(c.status) && <i className="needs-attention" title={c.status} />}
-            </button>
-            <button className="icon-button delete-chat" title="Delete this chat permanently" aria-label={`Delete chat: ${c.title}`} onClick={() => deleteChat(c.id, c.title)}><Icon name="trash" /></button>
-          </div>)}</div>
-          {!chats.length && <p className="muted">Your chats will appear here.</p>}
+          {space === "chat" ? <div className="history-items">{spaceChats.map(chatItem)}</div> : <div className="code-groups">
+            {groupCodeChats(spaceChats, codeStatus).map((g) => <div className="code-group" key={g.key}>
+              <h3 title={g.folder?.folder ?? g.chats[0]?.editor_folder ?? undefined}>{g.key === "projects" ? <>{g.label}</> : <><Icon name="code" />{g.label}</>}</h3>
+              <div className="history-items">{g.chats.map(chatItem)}{!g.chats.length && <p className="muted">VS Code is open here. Start a chat in VS Code.</p>}</div>
+            </div>)}
+            {hostedPerson && <p className="muted">Code tasks run on your own computer: link it below.</p>}
+            {account && <YourComputers computers={linked.computers} selected={selected} onOpen={(id) => navigate(id || null)} onLink={() => setLinkOpen(true)} onUnlink={unlinkComputer} />}
+          </div>}
+          {!spaceChats.length && <p className="muted">{space === "code" ? "Projects and VS Code chats will appear here." : "Your chats will appear here."}</p>}
         </section>
         <div className="rail-foot"><button onClick={() => openSettings(restricted ? "Project & model" : "Connections & billing")}><Icon name="settings" />Settings</button>
           {account?.role === "admin" && <a className="admin-link" href="/admin">Admin: people, limits and models</a>}
@@ -496,26 +572,34 @@ export function App() {
       </aside></>}
     <main className="stage">
       <div className="topbar">{!sidebar && <button className="icon-button" aria-label="Open sidebar" onClick={() => setSidebar(true)}><Icon name="panel" /></button>}
-        <span className="crumb">Workspace</span><span className="slash">/</span><span className="page-title">{title}</span>
+        <span className="crumb">{space === "code" ? "Code" : "Chat"}</span><span className="slash">/</span><span className="page-title">{title}</span>
         {current && !home && !benchmarks && !comparisonId && <div className="context-actions" role="group" aria-label="Chat context">
           <button className="secondary" disabled={Boolean(contextBusy)} title="Download a compact Markdown snapshot of this chat (paste it into any AI chat, or import it here later)" onClick={() => exportContext(current.run.id)}><Icon name="download" /><span>Export context</span></button>
           <button className="secondary" disabled={Boolean(contextBusy)} title="Attach an exported context file to this chat as background" onClick={() => chooseImport(current.run.id)}><Icon name="upload" /><span>Import context</span></button>
           <button className="secondary" disabled={Boolean(contextBusy)} title="Start a separate new chat with this chat's compact context already loaded (this chat stays as it is)" onClick={() => newChatWithImport(current.run.id)}><Icon name="newChat" /><span>New chat with import</span></button>
         </div>}
         {current && !home && !benchmarks && !comparisonId && <button className="icon-button delete-chat topbar-delete" title="Delete this chat permanently" aria-label="Delete this chat permanently" onClick={() => deleteChat(current.run.id, title)}><Icon name="trash" /></button>}
-        {!restricted && sandbox && <span className="sandbox-indicator" title={sandbox.detail}><i className={sandbox.available ? "online-dot" : "offline-dot"} />{sandbox.available ? "Sandbox ready" : "Sandbox offline"}</span>}
+        <DeviceState device={topDevice} />
       </div>
-      {!restricted && sandbox && !sandbox.available && <div className="banner bad">Sandbox unavailable. {sandbox.detail}</div>}
+      {!restricted && sandbox && !sandbox.available && current && current.run.source_kind !== "chat" && !current.run.editor_folder && <div className="banner bad">Sandbox unavailable. {sandbox.detail}</div>}
       {error && <div className="banner bad" role="alert">{error}</div>}
       {contextBusy && <div className="banner info" role="status">{contextBusy}</div>}
       {notice && <div className="banner ok" role="status">{notice} <button className="link" onClick={() => setNotice(null)}>Dismiss</button></div>}
       <input ref={fileInput} type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden onChange={(e) => onImportFile(e.target.files?.[0])} />
       {importPreview && <ImportPreviewCard preview={importPreview} onAttach={attachPreview} onCancel={() => setImportPreview(null)} />}
-      {config && <StartRun key={draftNumber} config={config} onStarted={started} home={home} tab={tab} onTab={openSettings} close={closeSettings} pendingImport={pendingImport} onImportUsed={() => setPendingImport(null)} onChooseImport={() => chooseImport("home")} />}
+      {config && <StartRun key={`${space}-${draftNumber}`} space={space} codeHome={codeHome} config={config} onStarted={started} home={home} tab={tab} onTab={openSettings} close={closeSettings} pendingImport={pendingImport} onImportUsed={() => setPendingImport(null)} onChooseImport={() => chooseImport("home")} />}
       {benchmarks && <div className="work-page"><h1>Benchmarks</h1><BenchmarksView /></div>}
       {comparisonId && <div className="work-page"><h1>Comparison</h1><CompareView key={comparisonId} id={comparisonId} onOpenRun={navigate} /></div>}
-      {!home && !benchmarks && !comparisonId && (current && config ?
-        <Conversation attachmentsEnabled={config.attachmentsEnabled} key={current.run.id} detail={current} models={config.models} allowedModels={config.allowedModels} reload={() => loadDetail(current.run.id)} onNavigate={started} /> :
+      {linkedSel && (linkedSel.chatId
+        ? <LinkedChatView key={selected!} computerId={linkedSel.computerId} chatId={linkedSel.chatId} onOpen={(id) => navigate(id || null)} />
+        : <div className="welcome linked-new" key={selected!}><div className="welcome-inner">
+          <h1>New chat on {devices.find((d) => d.id === linkedSel.computerId)?.name ?? "your computer"}</h1>
+          <p className="welcome-sub">It runs on that computer, like a chat started in VS Code there.</p>
+          <CodeStart devices={devices} deviceId={linkedSel.computerId} onDevice={(id) => { chooseDest(id); navigate(null); }} initialFolder={linkedSel.folder} onOpen={openStarted} />
+        </div></div>)}
+      {linkOpen && <LinkDialog computers={linked.computers} close={() => { setLinkOpen(false); linked.reload(); }} />}
+      {!home && !benchmarks && !comparisonId && !linkedSel && (current && config ?
+        <Conversation attachmentsEnabled={config.attachmentsEnabled} key={current.run.id} detail={current} models={config.models} allowedModels={config.allowedModels} reload={() => loadDetail(current.run.id)} onNavigate={started} codeStatus={codeStatus} /> :
         !error && <p className="loading">Loading conversation…</p>)}
     </main>
   </div>;
@@ -538,13 +622,24 @@ interface ChatDefaults {
   mcp: boolean;
 }
 const preferenceKey = "handoff-lab.chat-defaults.v1";
+
+/** The model button's list: the models usable now (hosted people: the ones the admin gave them; else every connected model, or the scripted mocks when nothing is connected). */
+function usableModels(config: Config): ModelOption[] {
+  if (config.allowedModels) return config.models.filter((m) => config.allowedModels!.includes(m.id));
+  const connected = config.models.filter((m) => !m.scripted && m.available && !m.billingBlocked);
+  return connected.length ? connected : config.models.filter((m) => m.scripted);
+}
 function readChatDefaults(): Partial<ChatDefaults> {
   if (account) return account.preferences as Partial<ChatDefaults>;
   try { return JSON.parse(localStorage.getItem(preferenceKey) ?? "{}") ?? {}; }
   catch { return {}; }
 }
 
-function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, onImportUsed, onChooseImport }: {
+function StartRun({ space, codeHome, config, onStarted, home, tab, onTab, close, pendingImport, onImportUsed, onChooseImport }: {
+  /** Milestone 22: Chat starts plain chats; Code starts work on files (project chooser + Agent picker). */
+  space: Space;
+  /** Milestone 26 (Code): the start screen (Runs on + Folder), or the setup steps. "Try the demo" switches to the sample project here. */
+  codeHome?: (onDemo: () => void) => ReactNode;
   config: Config; onStarted: (id: string) => void; home: boolean; tab: SettingsTab | null;
   onTab: (tab: SettingsTab) => void; close: () => void;
   /** Context to load as background into this new chat (Import context / New chat with import). */
@@ -553,17 +648,12 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   const [saved] = useState(readChatDefaults);
   const settingsChanged = useRef(false);
   const [task, setTask] = useState("");
-  // Every new chat starts as Just chat (the project type is chosen per chat, never carried over).
-  const [sourceKind, setSourceKind] = useState<"chat" | "fixture" | "path" | "empty">("chat");
-  const [fixture, setFixture] = useState(saved.fixture ?? config.fixtures[0] ?? "");
-  const [folder, setFolder] = useState(saved.folder ?? "");
-  // Where a NEW project is saved ("Empty folder"). Required, and deliberately not remembered:
-  // after a chat it is no longer empty, so every new project gets its own folder.
-  const [saveDir, setSaveDir] = useState("");
-  // Hosted people: the project's folder is on THEIR computer, picked in the browser (or a .zip after each reply).
   const hostedPerson = Boolean(account && account.role !== "admin");
-  const [localDir, setLocalDir] = useState<FileSystemDirectoryHandle | null>(null);
-  const [downloadOnly, setDownloadOnly] = useState(!canPickFolder);
+  // Milestone 26: a chat in Chat is always Just chat. In Code, tasks start from the start screen (a folder on a
+  // computer); this composer is used there only for the demo on a sample project.
+  const [sourceKind, setSourceKind] = useState<"chat" | "fixture">(space === "chat" ? "chat" : "fixture");
+  const [demo, setDemo] = useState(false);
+  const [fixture, setFixture] = useState(saved.fixture ?? config.fixtures[0] ?? "");
   const [modelId, setModelId] = useState(saved.modelId ?? "auto");
   const [allowed, setAllowed] = useState<LiveProvider[]>(saved.allowed ?? config.routing.defaultAllowedProviders);
   const [askWrites, setAskWrites] = useState(saved.askWrites ?? false);
@@ -575,8 +665,6 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   const [rules, setRules] = useState(saved.rules ?? "");
   const [contextBudget, setContextBudget] = useState(saved.contextBudget ?? 0);
   const [mcp, setMcp] = useState(saved.mcp ?? false);
-  // "Review before saving": per message, never remembered (off by default).
-  const [reviewFirst, setReviewFirst] = useState(false);
   // Incognito: per new chat, never remembered.
   const [incognito, setIncognito] = useState(false);
   const [sending, setSending] = useState(false);
@@ -586,7 +674,7 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   const [preview, setPreview] = useState<{ route?: RouteDecision; constraints?: Constraint[]; connection?: ConnectionInfo; error?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const defaults = JSON.stringify({ sourceKind, fixture, folder, modelId, allowed, askWrites, network, orchestration, maxSteps, maxMinutes, maxCost, rules, contextBudget, mcp });
+  const defaults = JSON.stringify({ fixture, modelId, allowed, askWrites, network, orchestration, maxSteps, maxMinutes, maxCost, rules, contextBudget, mcp });
   useEffect(() => {
     if (!settingsChanged.current) return;
     settingsChanged.current = false;
@@ -598,17 +686,12 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
     try { localStorage.setItem(preferenceKey, defaults); } catch { /* The current chat still uses these settings. */ }
   }, [defaults]);
 
-  const source = sourceKind === "chat" ? { kind: "chat" } : sourceKind === "fixture" ? { kind: "fixture", name: fixture } : sourceKind === "path" ? { kind: "path", path: folder }
-    : hostedPerson ? { kind: "empty", ...(localDir && !downloadOnly ? { localFolder: localDir.name } : { downloadOnly: true }) } : { kind: "empty", outputDir: saveDir };
+  const source = sourceKind === "chat" ? { kind: "chat" } : { kind: "fixture", name: fixture };
   // The model button next to Send: only the models usable right now (hosted people: the ones the admin
   // gave them; otherwise every connected model, or the scripted mocks when nothing is connected).
   // Auto is offered here too (local app only: hosted people use the models the admin gave them).
   // The full list stays in Settings → Project & model.
-  const usableNow = (() => {
-    if (config.allowedModels) return config.models.filter((m) => config.allowedModels!.includes(m.id));
-    const connected = config.models.filter((m) => !m.scripted && m.available && !m.billingBlocked);
-    return connected.length ? connected : config.models.filter((m) => m.scripted);
-  })();
+  const usableNow = usableModels(config);
   const picked = config.models.find((m) => m.id === modelId);
   const selectedModel = picked;
   const chipModels = !config.allowedModels && picked && !usableNow.includes(picked) && modelId !== "auto" ? [...usableNow, picked] : usableNow;
@@ -629,12 +712,10 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
     settings: { writePolicy: askWrites ? "ask" : "auto", network, orchestration, maxSteps, maxDurationMs: maxMinutes * 60_000, maxCostUsd: maxCost, contextBudgetTokens: contextBudget, mcp },
   };
   const payloadKey = JSON.stringify(payload);
-  // A local folder needs its path; a new project needs its save folder. No sending without them.
-  const missingFolder = (sourceKind === "path" && !folder.trim()) || (sourceKind === "empty" && (hostedPerson ? !localDir && !downloadOnly : !saveDir.trim()));
 
   // Route preview: computed locally on the server; nothing is sent to any provider.
   useEffect(() => {
-    if (!payload.task || missingFolder) {
+    if (!payload.task) {
       setPreview(null);
       return;
     }
@@ -662,16 +743,11 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
         }
       }
       const importedContext = pendingImport ? (pendingImport.snapshotId !== undefined ? { snapshotId: pendingImport.snapshotId } : { markdown: pendingImport.markdown }) : undefined;
-      const { runId } = await api<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ ...payload, attachment: await encodeAttachment(file), reviewBeforeSave: sourceKind === "empty" && reviewFirst, importedContext, ...(incognito ? { incognito: true } : {}) }) });
+      const { runId } = await api<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ ...payload, attachment: await encodeAttachment(file), importedContext, ...(incognito ? { incognito: true } : {}) }) });
       setFile(null);
       setTask("");
-      setReviewFirst(false);
       setIncognito(false);
       if (pendingImport) onImportUsed();
-      setSaveDir(""); // that folder now belongs to this chat; the next new project needs its own
-      // The chat remembers the folder on this person's computer (each reply's files are written there).
-      if (hostedPerson && sourceKind === "empty" && localDir && !downloadOnly) await saveFolder(runId, localDir).catch(() => {});
-      setLocalDir(null);
       onStarted(runId);
     } catch (e) {
       setError((e as Error).message);
@@ -682,45 +758,9 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   const mocks = config.models.filter((m) => m.scripted);
   const toggle = (p: LiveProvider) => setAllowed((a) => (a.includes(p) ? a.filter((x) => x !== p) : [...a, p]));
 
-  const sourceName = sourceKind === "chat" ? "Just chat" : sourceKind === "fixture" ? fixture : sourceKind === "empty"
-    ? (hostedPerson ? (localDir && !downloadOnly ? `New project → ${localDir.name}` : downloadOnly ? "New project (download)" : "Choose save folder") : saveDir.trim() ? `New project → ${saveDir.trim().split(/[\\/]/).filter(Boolean).pop()}` : "Choose save folder")
-    : folder || "Choose folder";
-  const chooseLocalDir = async () => {
-    try {
-      const dir = await pickFolder();
-      if (!(await isEmptyFolder(dir))) {
-        setError(`“${dir.name}” isn't empty. Choose a new or empty folder for the new project.`);
-        return;
-      }
-      setError(null);
-      setLocalDir(dir);
-      setDownloadOnly(false);
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") setError((e as Error).message);
-    }
-  };
-  const saveDirField = hostedPerson ? <div className="save-dir">
-    <span>Save the new project on your computer <b>(required)</b></span>
-    {canPickFolder ? <div className="local-dir">
-      <button type="button" className="secondary" onClick={chooseLocalDir}>{localDir ? `Folder: ${localDir.name} (change)` : "Choose a folder on your computer"}</button>
-      <label className="inline muted"><input type="checkbox" checked={downloadOnly} onChange={(e) => setDownloadOnly(e.target.checked)} /> Download as .zip instead</label>
-    </div> : <p className="muted">This browser can't save into a folder on your computer (use Chrome or Edge for that). You'll get <b>Download .zip</b> after each reply.</p>}
-    <small className="muted">AJS works on a temporary copy on its server; after every reply your browser writes the new and changed files into your folder. Files you change there yourself are never overwritten.</small>
-  </div> : <label className="save-dir">
-    <span>Save the new project in <b>(required)</b></span>
-    <input type="text" required aria-required="true" placeholder="C:\Users\me\projects\my-app  or  /home/me/my-app" value={saveDir} onChange={(e) => setSaveDir(e.target.value)} />
-    <small className="muted">A new or empty folder (it's created if it doesn't exist yet). The agent works on its own copy; after every reply AJS saves that reply's new and changed files here. Files you edit here yourself are never overwritten.</small>
-  </label>;
-  // "Local folder or repository": the path is required, right under the message box (not only in Settings).
-  const folderField = <label className="save-dir">
-    <span>Folder or repository on this computer <b>(required)</b></span>
-    <input type="text" required aria-required="true" placeholder="C:\Users\me\code\my-repo  or  /home/me/my-repo" value={folder} onChange={(e) => { settingsChanged.current = true; setFolder(e.target.value); }} />
-    <small className="muted">{account && account.role !== "admin"
-      ? "This means a folder on the computer running AJS, not on yours, so only the admin can use it. Use Just chat or a sample project."
-      : "An existing folder on this computer (a Git repository is fine). The agent works on a copy; your folder is never changed: you get a patch to apply."}</small>
-  </label>;
   const ready = previewKey === payloadKey && Boolean(preview?.route);
   const loadDemo = () => {
+    setDemo(true);
     setTask(FLAGSHIP.task);
     setRules("");
     setSourceKind("fixture");
@@ -732,10 +772,12 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   return <>
     {home && <div className="welcome"><div className="welcome-inner">
       <div className="welcome-mark"><Mark label="AJS" /></div>
-      <h1>What are we working on?</h1>
-      <p className="welcome-sub">{restricted ? "Start a private chat or import context from a previous one." : "Ask a question or give your coding agent a task."}</p>
-      <Composer placeholder={sourceKind === "chat" ? "Message AJS… (just chat: no project, no tools)" : undefined} value={task} onChange={setTask} send={run} disabled={!payload.task || sending || (!!file && !isAuto && !supportsAttachments(chosenModel?.provider)) || missingFolder || Boolean(previewKey === payloadKey && preview?.error)}>
-        <button type="button" className="tool-chip" onClick={() => onTab("Project & model")}><Icon name="folder" /><span>{sourceName}</span></button>
+      <h1>{space === "code" ? "What are we building?" : "What are we talking about?"}</h1>
+      <p className="welcome-sub">{space === "code" ? (hostedPerson ? "Give your coding agent a task. It runs on your own computer, with its models and keys; you review and apply the changes in VS Code there." : "Give your coding agent a task on a folder or a project. Your VS Code chats are in the list on the left.") : "Ask anything. Projects, folders and VS Code chats are in Code."}</p>
+      {space === "code" && codeHome && !demo ? codeHome(loadDemo) : <>
+      <Composer placeholder={sourceKind === "chat" ? "Message AJS… (just chat: no project, no tools)" : undefined} value={task} onChange={setTask} send={run} disabled={!payload.task || sending || (!!file && !isAuto && !supportsAttachments(chosenModel?.provider)) || Boolean(previewKey === payloadKey && preview?.error)}>
+        {space === "code" && <button type="button" className="tool-chip" title="The demo runs on a built-in sample project. Back to your folders" onClick={() => setDemo(false)}><Icon name="folder" /><span>Sample: {fixture} (demo)</span><Icon name="close" /></button>}
+        {space === "code" && <AgentChip value={orchestration} onChange={(v) => { settingsChanged.current = true; setOrchestration(v); }} />}
         <label className="model-chip" title={isAuto ? "Auto picks the model for each message (Settings → Models & routing)" : "Model for this chat (all models: Settings → Project & model)"}>
           <span className="sr-only">Model for this chat</span>
           <select aria-label="Model for this chat" value={isAuto ? "auto" : chosenModel?.id ?? ""} disabled={!chipModels.length && !canAuto} onChange={(e) => { settingsChanged.current = true; setModelId(e.target.value); }}>
@@ -744,15 +786,11 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
             {chipModels.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
         </label>
-        {sourceKind === "empty" && <ReviewToggle on={reviewFirst} onChange={setReviewFirst} />}
         {config.memory?.available && config.memory.enabled && <IncognitoToggle on={incognito} onChange={setIncognito} />}
         {config.attachmentsEnabled && <AttachmentPicker file={file} provider={chosenModel?.provider} anyModel={isAuto} sending={sending} onChange={setFile} onError={setError} />}
         {!pendingImport && <button type="button" className="tool-chip" title="Load an exported context file as background for this new chat" onClick={onChooseImport}><Icon name="upload" /><span>Import context</span></button>}
       </Composer>
       {pendingImport && <ContextChip title={pendingImport.title} covers={pendingImport.covers} tokens={pendingImport.tokens} pending={pendingImport.pending} note="Loaded once as background into this new chat; it starts with your next message." onRemove={onImportUsed} />}
-      {sourceKind === "empty" && saveDirField}
-      {sourceKind === "path" && folderField}
-      {task.trim() && missingFolder && <p className="hint" role="status">{sourceKind === "empty" ? "Choose where to save the new project first: sending is off until you do." : "Enter the folder or repository path first: sending is off until you do."}</p>}
       {payload.task && preview?.route && <details className="route-info"><summary>{preview.route.modelId}{preview.route.tier ? <> <TierPill tier={preview.route.tier} /></> : null} · {preview.connection?.billing.label ?? preview.route.provider} · Run details</summary>
         <p>{preview.route.explanation}</p>{preview.connection && <ConnectionLine info={preview.connection} provider={preview.route.provider} />}
         <small>Estimated first call up to ${preview.route.estimate.firstCallMaxCostUsd.toFixed(4)} · run limit ${preview.route.estimate.maxCostUsd}</small>
@@ -760,97 +798,20 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
       </details>}
       {payload.task && preview?.route && !preview.route.scripted && preview.connection && <ConnectionLine provider={preview.route.provider} info={preview.connection} />}
       {(error || (previewKey === payloadKey && preview?.error)) && <p className="error" role="alert">{error ?? preview?.error}</p>}
-      {!restricted && <div className="suggestions">
-        <button onClick={() => setTask(DEFAULT_TASK)}><Icon name="code" />Explore project</button>
-        <button onClick={() => { setSourceKind("fixture"); setFixture("buggy-calculator"); setModelId("mock-fix-tests-v1"); setTask("Find the failing calculator test and fix the bug."); }}><Icon name="terminal" />Fix a test</button>
-        <button onClick={loadDemo} title="Load the 2-minute demo"><Icon name="play" />Try the demo</button>
+      {space === "code" && <div className="suggestions">
+        <button onClick={() => setDemo(false)}><Icon name="folder" />Back to your folders</button>
+        <button onClick={() => { setFixture("buggy-calculator"); setModelId("mock-fix-tests-v1"); setTask("Find the failing calculator test and fix the bug."); }}><Icon name="terminal" />Demo: fix a test</button>
       </div>}
+      </>}
     </div></div>}
     {tab && <SettingsDialog tab={tab} onTab={onTab} close={close}>
       {tab === "Connections & billing" && <SettingsView />}
       {tab === "Models & routing" && <RoutingSettings models={config.models as CardModel[]} />}
       {tab === "Memory" && <MemorySettings />}
       {tab === "Project & model" && <div onChangeCapture={() => { settingsChanged.current = true; }}><h3>New chat defaults</h3>
-      {!restricted && <fieldset className="source-options">
-        <legend>What should this chat work on?</legend>
-        <label className="inline">
-          <input type="radio" checked={sourceKind === "chat"} onChange={() => setSourceKind("chat")} /> <b>Just chat</b> (no project)
-        </label>
-        <small className="muted source-hint">A normal conversation: ask questions, get explanations or code snippets right in the chat. No files, no tools, no sandbox, nothing to check.</small>
-        <label className="inline">
-          <input type="radio" checked={sourceKind === "fixture"} onChange={() => setSourceKind("fixture")} /> Sample project
-        </label>
-        <small className="muted source-hint">A small built-in practice project (e.g. a buggy calculator). The agent reads, edits and tests a copy of it. Good for trying AJS safely.</small>
-        {sourceKind === "fixture" && (
-          <select value={fixture} onChange={(e) => setFixture(e.target.value)}>
-            {config.fixtures.map((f) => (
-              <option key={f}>{f}</option>
-            ))}
-          </select>
-        )}
-        <label className="inline">
-          <input type="radio" checked={sourceKind === "path"} onChange={() => setSourceKind("path")} /> Local folder / repository
-        </label>
-        <small className="muted source-hint">Your own code. AJS copies the folder (including uncommitted changes) and works on the copy; your folder is never modified. You get a diff and a .patch to apply yourself.</small>
-        {sourceKind === "path" && <input type="text" placeholder="C:\\path\\to\\repo  or  /home/me/repo" value={folder} onChange={(e) => setFolder(e.target.value)} />}
-        <label className="inline">
-          <input type="radio" checked={sourceKind === "empty"} onChange={() => setSourceKind("empty")} /> Empty folder
-        </label>
-        <small className="muted source-hint">Start a new project (e.g. "build a small CLI that…"). You choose the folder it is saved in before the chat starts; tools and the sandbox are available, and every reply's files are saved into that folder.</small>
-        {sourceKind === "empty" && saveDirField}
-        <details className="source-compare">
-          <summary>How these differ</summary>
-          <table className="facts">
-            <thead>
-              <tr>
-                <th></th>
-                <th>Just chat</th>
-                <th>Sample project</th>
-                <th>Local folder</th>
-                <th>Empty folder</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th>Files the agent sees</th>
-                <td>None</td>
-                <td>A built-in practice project</td>
-                <td>A copy of your folder</td>
-                <td>None at first (the folder you choose must be new or empty)</td>
-              </tr>
-              <tr>
-                <th>Can read/edit files and run tests</th>
-                <td>No: answers only</td>
-                <td>Yes, in the copy</td>
-                <td>Yes, in the copy</td>
-                <td>Yes, creates new files</td>
-              </tr>
-              <tr>
-                <th>Your own files changed</th>
-                <td>Never</td>
-                <td>Never</td>
-                <td>Never (you apply the patch)</td>
-                <td>Only the save folder you chose: each reply's new files are copied there (your own edits there are never overwritten)</td>
-              </tr>
-              <tr>
-                <th>Diff, checks, checkpoints</th>
-                <td>No</td>
-                <td>Yes</td>
-                <td>Yes</td>
-                <td>Yes</td>
-              </tr>
-              <tr>
-                <th>Best for</th>
-                <td>Questions, explanations, snippets</td>
-                <td>Trying AJS safely</td>
-                <td>Real work on your code</td>
-                <td>New projects from scratch</td>
-              </tr>
-            </tbody>
-          </table>
-        </details>
-      </fieldset>}
-      {!restricted && sourceKind === "chat" && <p className="muted">In a chat, “How to run it”, rules about files, and sandbox settings don't apply. With no provider connected, a scripted demo chat model answers and says so; connect a real model in Connections &amp; billing.</p>}
+      {!restricted && space === "code" && <p className="muted">Choose the computer and the folder in the message box: “Runs on” and “Folder” (a folder on that computer, a new folder, or an upload).</p>}
+      {!restricted && space === "chat" && <p className="muted">Projects, folders and VS Code chats are in Code (the &lt;/&gt; button at the top left).</p>}
+      {!restricted && sourceKind === "chat" && <p className="muted">In a chat, the Agent choice, rules about files, and sandbox settings don't apply. With no provider connected, a scripted demo chat model answers and says so; connect a real model in Connections &amp; billing.</p>}
       <label>
         Model
         <select value={modelId} onChange={(e) => setModelId(e.target.value)}>
@@ -882,14 +843,14 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
           </small>
         )}
       </label>
-      {!restricted && <label>
-        How to run it
+      {!restricted && space === "code" && <label>
+        Agent
         <select value={orchestration} onChange={(e) => setOrchestration(e.target.value as typeof orchestration)}>
-          <option value="auto">Auto: simple tasks direct, larger coding tasks as a team</option>
-          <option value="direct">Direct: one agent</option>
+          <option value="auto">Auto: one agent for most work, a team for larger coding tasks</option>
+          <option value="direct">One agent</option>
           <option value="team">Team: planner → coder ∥ test writer → reviewer → ≤1 repair</option>
         </select>
-        <small className="muted">Every role uses the same selected model. Results are judged by checks that actually run.</small>
+        <small className="muted">{AGENT_HELP[orchestration]} Every role uses the same selected model. Results are judged by checks that actually run.</small>
       </label>}
       </div>}
       {tab === "Permissions" && <div onChangeCapture={() => { settingsChanged.current = true; }}><h3>New chat permissions</h3>
@@ -946,8 +907,10 @@ function StartRun({ config, onStarted, home, tab, onTab, close, pendingImport, o
   </>;
 }
 
-function Conversation({ detail, models, allowedModels, reload, onNavigate, attachmentsEnabled }: {
+function Conversation({ detail, models, allowedModels, reload, onNavigate, attachmentsEnabled, codeStatus }: {
   attachmentsEnabled?: boolean;
+  /** Milestone 22: this computer's Runback and VS Code (for a VS Code chat opened on the web). */
+  codeStatus?: CodeStatus | null;
   detail: RunDetail; models: ModelOption[]; allowedModels?: string[]; reload: () => Promise<void>; onNavigate: (id: string) => void;
 }) {
   const [message, setMessage] = useState("");
@@ -970,6 +933,10 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
   const latest = turns[turns.length - 1];
   const busy = ACTIVE.has(run.status) || run.status === "paused";
   const heldSave = detail.saveState?.state === "held";
+  // A VS Code chat runs on this computer's Runback: with it offline, a message would only wait.
+  const vsCodeOffline = Boolean(run.editor_folder) && codeStatus?.runback.online === false;
+  // Milestone 24: a person's project chat from before: its Code work ran on this website, which now runs only Just chat for them.
+  const retiredHere = Boolean(account && account.role !== "admin") && run.source_kind !== "chat";
   const anchor = useRef<HTMLDivElement>(null);
   useEffect(() => { if (index > 0) anchor.current?.scrollIntoView({ block: "start" }); }, [index]);
   // Messages sent while this reply runs wait in a queue (on the server) and go out, in order, when it finishes.
@@ -980,7 +947,8 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
   const follow = useRef(waiting.length > 0 && latest.id === run.id);
   if (waiting.length > 0 && latest.id === run.id) follow.current = true;
   useEffect(() => { if (latest.id !== run.id && follow.current) onNavigate(latest.id); }, [latest.id, run.id, onNavigate]);
-  // Hosted Empty-folder project: the folder lives on this person's computer (see localFolders.ts).
+  // A person's Empty-folder project from before Milestone 24: its folder is on their computer (see localFolders.ts).
+  // The chat can't continue here any more, but they can still save its last reply's files into that folder.
   const hostedProject = Boolean(account && account.role !== "admin" && run.output_dir);
   const [localDir, setLocalDir] = useState<FileSystemDirectoryHandle | null>(null);
   useEffect(() => { if (hostedProject) void loadFolder(turns[0].id).then((d) => setLocalDir(d ?? null)); }, [hostedProject, turns[0].id]);
@@ -988,13 +956,6 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
     setSending(true);
     setError("");
     try {
-      // Before a follow-up: the last reply's files are in the folder, then the folder's CURRENT files go
-      // to AJS, so this message starts from the person's own edits. (Queued messages start from AJS's copy.)
-      if (hostedProject && localDir && !busy && latest.id === run.id) {
-        if (!(await folderPermission(localDir, true))) throw new Error(`Allow AJS to use “${localDir.name}” to continue this project.`);
-        await syncTurnToFolder(run.id, localDir);
-        await api(`/api/runs/${run.id}/folder-snapshot`, { method: "POST", body: JSON.stringify({ files: await readFolder(localDir) }) });
-      }
       const r = await api<{ queued: true } | { queued: false; runId: string }>(`/api/runs/${run.id}/messages`, { method: "POST", body: JSON.stringify({ message: attachmentPrompt(message, file), attachment: await encodeAttachment(file), ...(nextModel !== current ? { modelId: nextModel } : {}), ...(run.output_dir && reviewFirst ? { reviewBeforeSave: true } : {}) }) });
       setFile(null);
       setMessage("");
@@ -1029,9 +990,12 @@ function Conversation({ detail, models, allowedModels, reload, onNavigate, attac
         <button type="button" className="link" title="Remove this message from the queue; it will not be sent" onClick={() => unqueue(q.id)}>{q.status === "waiting" ? "Cancel" : "Dismiss"}</button>
       </div>
     </article>)}</div>
+    {run.editor_folder && <VsCodeChatPanel chatId={turns[0].id} folder={run.editor_folder} status={codeStatus ?? null} version={`${latest.id}:${latest.status}`} savesToFolder={(JSON.parse(run.settings || "{}") as { saveToFolder?: boolean }).saveToFolder === true} />}
     <RunView detail={detail} models={models} reload={reload} onNavigate={onNavigate} />
     <div className="reply-dock">{latest.id !== run.id ? <button className="secondary" onClick={() => onNavigate(latest.id)}>Continue at latest message</button> :
-      <><Composer followUp value={message} onChange={setMessage} send={send} disabled={sending || !attachmentPrompt(message, file) || (!!file && !supportsAttachments(chosen?.provider))} onStop={busy ? stop : undefined}>
+      <>{vsCodeOffline && <p className="notice" role="status">This computer's Runback is offline, so this VS Code chat can't continue right now. Open VS Code (Runback starts with it) or run <code>npm run demo</code>.</p>}
+      {retiredHere && <p className="notice" role="status">Code tasks run on your own computer now, not on this website, so this project chat can't continue here. It stays readable. Start the task again in Code on your linked computer.</p>}
+      <Composer followUp value={message} onChange={setMessage} send={send} disabled={sending || vsCodeOffline || retiredHere || !attachmentPrompt(message, file) || (!!file && !supportsAttachments(chosen?.provider))} onStop={busy ? stop : undefined}>
         <label className="reply-model">
           <span className="sr-only">Model for your next message</span>
           <select aria-label="Model for your next message" value={nextModel} onChange={(e) => setNextModel(e.target.value)}>
@@ -1317,7 +1281,7 @@ function ConstraintList({ constraints, title }: { constraints: Constraint[]; tit
         {constraints.map((c) => (
           <li key={c.id}>
             <span className={`pill ${c.enforcement === "enforced" ? "ok" : "warn"}`}>{c.enforcement}</span> <b>{c.id}</b> “{c.text}”{" "}
-            <span className="muted">(from the {c.source === "task" ? "task" : "rules field"})</span>
+            <span className="muted">(from {c.source === "task" ? "the task" : c.source === "lock" ? "a lock set in VS Code" : "the rules field"})</span>
             <div className="muted">→ {c.interpreted}</div>
             {c.notes.map((n, i) => (
               <div key={i} className="warn">

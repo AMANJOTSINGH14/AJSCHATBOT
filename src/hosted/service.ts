@@ -15,7 +15,7 @@ import {
   type Account, type Identity,
 } from "./accounts";
 import { usageMeter, type Limits, type PersonLimits } from "./usage";
-import { replaceFolderContents } from "../server/turnFiles";
+import { linkService } from "./link";
 
 // Hosted AJS: each person signs up with email + password (Google sign-in only if configured).
 //   - The ADMIN (the first account, or RUNBACK_ADMIN_EMAIL) gets the full app on the operator's own data:
@@ -43,6 +43,8 @@ export interface HostedOptions {
   verify?: (credential: string) => Promise<Identity | undefined>;
   /** Milestone 16: memory across chats for people (each person's memory is private, in their own database). Default on. */
   memory?: boolean;
+  /** Milestone 23: how long a linked computer counts as online after it last called in, and the longest poll (tests shorten them). */
+  link?: { onlineMs?: number; maxWaitMs?: number };
 }
 
 /**
@@ -73,6 +75,16 @@ const reads = /^\/api\/(config|status|chats|connections|evals|evals\/[^/]+|runs|
 const writes = /^\/api\/(runs|route\/preview|runs\/[^/]+\/(messages|retry|switch-model|cancel|review|save-changes|keep-unsaved)|context\/preview|chats\/[^/]+\/(context-snapshot|context)|approvals\/\d+|settings\/memory|memory\/(entries|entries\/\d+|changes\/\d+\/undo|reset))$/;
 /** Changing connections or billing: the admin only (people see the same tab, read-only). */
 const operatorOnly = /^\/(api\/connections\/|api\/settings\/billing|oauth\/)/;
+/** Milestone 24: why the website doesn't run a person's Code task itself. */
+const CODE_ON_YOUR_COMPUTER =
+  "Code tasks run on your own computer now, not on this website. Link it in Code (Your computers → Link a computer, with Runback for VS Code), then start the task there. Chat works here as before.";
+
+/** A chat whose first message worked on a project (not Just chat): those ran on this server before Milestone 24. */
+function projectChat(db: Db, runId: string): boolean {
+  const row = db.prepare(`SELECT r.source_kind AS kind FROM runs r WHERE r.id = COALESCE((SELECT root_id FROM chat_turns WHERE run_id = ?), ?)`).get(runId, runId) as { kind: string } | undefined;
+  return Boolean(row && row.kind !== "chat");
+}
+
 const deletes = /^\/api\/(chats\/[^/]+(?:\/context)?|queue\/\d+|memory\/entries\/\d+)$/;
 
 /** At most this many failed sign-ins per email (and per address) in 15 minutes. */
@@ -99,6 +111,8 @@ export function hostedService(opts: HostedOptions) {
   for (const n of [opts.limits.parallel, opts.limits.callsPerMinute]) if (!Number.isSafeInteger(n)) throw new Error("Call limits must be whole numbers.");
   const index = fs.readFileSync(path.join(opts.webDir, "index.html"), "utf8");
   const accounts = openAccounts(opts.directory);
+  // Milestone 23: computers linked to accounts. The operator's own Runback (the admin's Code) can't be linked again.
+  const link = linkService({ accounts, origin: opts.origin, uploadsDir: path.join(opts.directory, "link-uploads"), ...opts.link });
   /** Every model the admin's connections can run right now (+ the scripted mocks). */
   const enabledModels = () => catalogWith(store).filter((m) => { const c = connectionForModel(store, m); return c.available && !c.billingBlocked; });
   /** Models that run on the admin's personal ChatGPT plan (shown as such on the admin page). */
@@ -145,29 +159,17 @@ export function hostedService(opts: HostedOptions) {
     res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "X-Frame-Options": "DENY" });
     next();
   });
+  // Milestone 23: linked computers call in with their link token (server to server: no cookies, no Origin).
+  app.use("/link/api", link.computerApi);
   app.post(["/api/runs", "/api/runs/:id/messages"], express.json({ limit: "7mb" }));
-  app.post("/api/runs/:id/folder-snapshot", express.json({ limit: "36mb" }));
+  // Milestone 26: a folder's files arrive in parts of up to 6 MB (base64 in JSON).
+  app.post(["/api/link/computers/:id/uploads/:upload/files", "/api/code/uploads/:id/files"], express.json({ limit: "10mb" }));
   app.use(express.json({ limit: "1mb" }));
   app.use((req, res, next) => {
     if (!["GET", "HEAD"].includes(req.method) && req.headers.origin !== opts.origin)
       return res.status(403).json({ error: "Invalid request origin." });
     next();
   });
-
-  /**
-   * A person's Empty-folder project: <hosted>/projects/<person>/<name>, never anywhere else on this
-   * computer. The name is what they typed (only its last part, made safe); a used name gets -2, -3….
-   */
-  function personProjectDir(id: string, typed: unknown, reserve: boolean): string {
-    const base = path.join(opts.directory, "projects", id);
-    fs.mkdirSync(base, { recursive: true });
-    const last = String(typed ?? "").split(/[\\/]/).filter(Boolean).pop() ?? "";
-    const name = last.replace(/[^A-Za-z0-9._ -]/g, "-").replace(/^[.\s-]+|[.\s]+$/g, "").slice(0, 60) || "project";
-    let dir = path.join(base, name);
-    for (let n = 2; fs.existsSync(dir) && fs.readdirSync(dir).length > 0; n++) dir = path.join(base, `${name}-${n}`);
-    if (reserve) fs.mkdirSync(dir, { recursive: true });
-    return dir;
-  }
 
   // The admin's full app, on the operator's own data (kept open while the service runs).
   let adminSpace: { api: express.Express; worker: ReturnType<typeof startWorker> } | undefined;
@@ -272,7 +274,8 @@ ${nonce ? `<script>function init(){google.accounts.id.initialize({client_id:${sc
   google.accounts.id.renderButton(document.getElementById('google'),{theme:'outline',size:'large',text:'continue_with'})}</script>
 <script src="https://accounts.google.com/gsi/client" async onload="init()"></script>` : ""}</html>`;
 
-  app.get("/", (req, res) => {
+  // Milestone 22: the Code space has its own address (it can stay open in its own tab).
+  app.get(["/", "/code"], (req, res) => {
     const user = currentUser(accounts, cookie(req, sessionCookie));
     if (user) return res.type("html").send(index.replace("</head>", () =>
       "<script>window.runbackAccount=" + scriptJson({ id: user.id, email: user.email, role: user.role, preferences: JSON.parse(user.preferences) }) + ";</script></head>"));
@@ -438,6 +441,8 @@ document.querySelectorAll("details.dd").forEach(d=>d.addEventListener("change",(
       return res.status(404).json({ error: "Resource unavailable." });
     }
     res.locals.user = user;
+    // Milestone 23: every account's linked computers (the admin's too), checked per account in link.ts.
+    if (req.path.startsWith("/api/link/")) return link.browser(req, res, user);
     // The admin uses the full app on the operator's data: every route, model and project type.
     if (user.role === "admin") return admin(user.id).api(req, res, next);
     next();
@@ -445,21 +450,6 @@ document.querySelectorAll("details.dd").forEach(d=>d.addEventListener("change",(
 
   app.use((req, res, next) => {
     if (req.method !== "GET" && operatorOnly.test(req.path)) return res.status(403).json({ error: "Only the admin can change connections and billing." });
-    // Their browser sends the CURRENT contents of the folder on their computer before a follow-up, so the
-    // next turn starts from their own edits. Written only into their own project space on this server.
-    const snap = /^\/api\/runs\/([^/]+)\/folder-snapshot$/.exec(req.path);
-    if (req.method === "POST" && snap) {
-      const user = res.locals.user as Account;
-      const db = workspace(user.id).db;
-      const run = db.prepare("SELECT output_dir FROM runs WHERE id=?").get(snap[1]) as { output_dir: string | null } | undefined;
-      const base = path.resolve(opts.directory, "projects", user.id) + path.sep;
-      if (!run?.output_dir || !path.resolve(run.output_dir).startsWith(base)) return res.status(404).json({ error: "This chat has no project folder." });
-      try {
-        return res.json(replaceFolderContents(run.output_dir, req.body?.files));
-      } catch (err) {
-        return res.status(400).json({ error: (err as Error).message });
-      }
-    }
     const permitted = req.method === "GET" ? reads : req.method === "POST" ? writes : req.method === "DELETE" ? deletes : null;
     if (!permitted?.test(req.path)) return res.status(404).json({ error: "Resource unavailable." });
     const user = res.locals.user as Account;
@@ -467,20 +457,10 @@ document.querySelectorAll("details.dd").forEach(d=>d.addEventListener("change",(
     if (req.method === "POST") {
       if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) return res.status(400).json({ error: "Invalid request." });
       if (req.path === "/api/runs" || req.path === "/api/route/preview") {
-        // A Local folder means a folder on the AJS computer: the admin's only. An Empty-folder project of
-        // anyone else lives in their own private project space here (what they type is just its name).
-        const kind = req.body.source?.kind ?? "chat";
-        if (kind === "path") return res.status(400).json({ error: "A Local folder means a folder on the AJS computer, so only the admin can use it. Use Empty folder, Just chat or a sample project." });
-        if (kind === "empty") {
-          // The project's real home is a folder on THEIR computer, picked in their browser (Chrome/Edge),
-          // or "download only" (a .zip after each reply). A typed path can't be reached from here.
-          const picked = typeof req.body.source?.localFolder === "string" ? req.body.source.localFolder.trim() : "";
-          if (!picked && req.body.source?.downloadOnly !== true) {
-            return res.status(400).json({ error: "A path you type is on your computer, which AJS can't reach. Click “Choose a folder on your computer” (Chrome or Edge), or choose “Download as .zip” instead." });
-          }
-          req.body.source = { kind: "empty", outputDir: personProjectDir(user.id, picked || "project", req.path === "/api/runs") };
-        }
-        else req.body.source = kind === "fixture" ? { kind: "fixture", name: String(req.body.source.name ?? "") } : { kind: "chat" };
+        // Milestone 24: people's Code tasks run on their own computer (Code → Your computers), never on
+        // this server: the website runs only Just chat for them.
+        if ((req.body.source?.kind ?? "chat") !== "chat") return res.status(400).json({ error: CODE_ON_YOUR_COMPUTER });
+        req.body.source = { kind: "chat" };
         req.body.settings = { ...req.body.settings, network: false, mcp: false };
         if (!req.body.modelId || req.body.modelId === "auto") {
           const permittedProviders = req.body.dataPolicy?.allowedProviders;
@@ -490,6 +470,8 @@ document.querySelectorAll("details.dd").forEach(d=>d.addEventListener("change",(
           }) ?? "";
         }
         if (!mine.models.has(req.body.modelId)) return res.status(400).json({ error: "Choose a model enabled for your account." });
+      } else if (/^\/api\/runs\/[^/]+\/(messages|retry|switch-model)$/.test(req.path) && projectChat(workspace(user.id).db, req.path.split("/")[3])) {
+        return res.status(400).json({ error: CODE_ON_YOUR_COMPUTER });
       } else if (req.body.modelId != null && !mine.models.has(req.body.modelId)) {
         return res.status(400).json({ error: "Choose a model enabled for your account." });
       }
@@ -516,6 +498,7 @@ document.querySelectorAll("details.dd").forEach(d=>d.addEventListener("change",(
   app.use((_req, res) => res.status(404).json({ error: "Resource unavailable." }));
   return { app, async close() {
     clearInterval(cleanup);
+    link.close();
     await Promise.all([...closing, ...[...spaces.values()].map(async space => { await space.worker.stop(); space.db.close(); }), adminSpace?.worker.stop()]);
     operatorDb.close();
     accounts.close();

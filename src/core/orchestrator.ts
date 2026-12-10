@@ -114,6 +114,8 @@ export interface TaskOptions {
   workspace: string;
   signal?: AbortSignal;
   emit: (type: string, payload: Record<string, unknown>) => void;
+  /** Milestone 18: reply text while it's written (see HarnessOptions.onTextDelta). */
+  onTextDelta?: (requestId: string, delta: string) => void;
   journalFor: (scope: RoleName) => RunJournal;
   approvalsFor: (scope: RoleName) => ApprovalGate;
   state: { load(): OrchestrationState | undefined; save(s: OrchestrationState): void };
@@ -417,6 +419,7 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
       memory: opts.memory,
       pastChats: role === "main" ? opts.pastChats : undefined,
       onEvent: (e) => emit(e.type, tag ? { ...e.payload, role } : e.payload),
+      onTextDelta: opts.onTextDelta ? (requestId, delta) => opts.onTextDelta!(tag ? `${role}:${requestId}` : requestId, delta) : undefined,
     });
     const rec: RoleRecord = {
       role,
@@ -472,7 +475,8 @@ export async function runTask(opts: TaskOptions): Promise<TaskOutcome> {
     if (st.phase === "direct") {
       await runRole("main", opts.workspace, undefined);
       const changed = diffWorkspace(opts.baseline, opts.workspace).length > 0;
-      const hasProtected = ledger.some((c) => c.kind === "no_write");
+      // Milestone 20: a VS Code lock alone doesn't force checks (with nothing changed it is intact anyway).
+      const hasProtected = ledger.some((c) => c.kind === "no_write" && c.source !== "lock");
       // A chat has no project, so there is nothing to check.
       const mustVerify = !opts.chatOnly && (changed || hasProtected || opts.alwaysVerify === true);
       st.checks = mustVerify ? await verify("after the agent") : [];

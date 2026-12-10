@@ -5,10 +5,16 @@ import type { Db } from "./db";
 // (its stable root). Original messages are never modified; the summary only says how many
 // turns from the start it covers and which turn was the last one fully covered.
 
-/** The stable root of the chat that `runId` belongs to (a comparison branch or a single run is its own root). */
+/**
+ * The stable root of the chat that `runId` belongs to (a comparison branch or a single run is its own root).
+ * Milestone 19: an alternative of a turn ("Try with…" in VS Code) belongs to that turn's chat, so it
+ * gets the chat's incognito state, saved memory and imported context, never a fresh chat's.
+ */
 export function chatRootOf(db: Db, runId: string): string {
   const link = db.prepare("SELECT root_id FROM chat_turns WHERE run_id = ?").get(runId) as { root_id: string } | undefined;
-  return link?.root_id ?? runId;
+  if (link) return link.root_id;
+  const alt = db.prepare("SELECT alternative_of FROM runs WHERE id = ?").get(runId) as { alternative_of: string | null } | undefined;
+  return alt?.alternative_of ? chatRootOf(db, alt.alternative_of) : runId;
 }
 
 export function getChatSummary(db: Db, rootId: string): StoredSummary | null {
@@ -50,13 +56,14 @@ export function saveChatSummary(
  */
 export function uncoveredTurns(db: Db, runId: string, summary: StoredSummary | null): HistoryTurn[] {
   const root = chatRootOf(db, runId);
-  const current = db.prepare("SELECT rowid AS r FROM runs WHERE id = ?").get(runId) as { r: number } | undefined;
+  // An alternative of a turn sees the turns before that turn (never the turn it replaces).
+  const current = db.prepare("SELECT COALESCE(o.rowid, r.rowid) AS r FROM runs r LEFT JOIN runs o ON o.id = r.alternative_of WHERE r.id = ?").get(runId) as { r: number } | undefined;
   if (!current) return [];
   const coveredRow = summary ? ((db.prepare("SELECT rowid AS r FROM runs WHERE id = ?").get(summary.coveredTurnId) as { r: number } | undefined)?.r ?? 0) : 0;
   const rows = db
     .prepare(
-      `SELECT r.id, COALESCE(t.message, r.task) AS message, r.final_text AS reply, r.status
-       FROM runs r LEFT JOIN chat_turns t ON t.run_id = r.id
+      `SELECT r.id, COALESCE(t.message, r.task) AS message, COALESCE(alt.final_text, r.final_text) AS reply, COALESCE(alt.status, r.status) AS status
+       FROM runs r LEFT JOIN chat_turns t ON t.run_id = r.id LEFT JOIN runs alt ON alt.id = r.adopted_alt
        WHERE (r.id = @root OR t.root_id = @root) AND r.rowid < @current AND r.rowid > @covered
        ORDER BY r.rowid`,
     )

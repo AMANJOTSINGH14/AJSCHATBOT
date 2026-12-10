@@ -13,11 +13,12 @@ export const STALE_AFTER_MS = 10_000;
 
 // ---------- Workers ----------------------------------------------------------
 
-export function registerWorker(db: Db, workerId: string, pid: number): void {
+/** `editorRuns: false`: this worker never takes a VS Code chat's run (the hosted service's worker). */
+export function registerWorker(db: Db, workerId: string, pid: number, opts: { editorRuns?: boolean } = {}): void {
   db.prepare(
-    `INSERT INTO workers (id, pid, started_at, heartbeat_at, stopped) VALUES (?, ?, ?, ?, 0)
-     ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, heartbeat_at=excluded.heartbeat_at, stopped=0`,
-  ).run(workerId, pid, new Date().toISOString(), Date.now());
+    `INSERT INTO workers (id, pid, started_at, heartbeat_at, stopped, editor_runs) VALUES (?, ?, ?, ?, 0, ?)
+     ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, heartbeat_at=excluded.heartbeat_at, stopped=0, editor_runs=excluded.editor_runs`,
+  ).run(workerId, pid, new Date().toISOString(), Date.now(), opts.editorRuns === false ? 0 : 1);
 }
 
 export function workerHeartbeat(db: Db, workerId: string, runIds: string[]): void {
@@ -40,8 +41,10 @@ export interface WorkerInfo {
   lastHeartbeatMsAgo?: number;
 }
 
-export function workerStatus(db: Db): WorkerInfo {
-  const row = db.prepare(`SELECT * FROM workers WHERE stopped = 0 ORDER BY heartbeat_at DESC LIMIT 1`).get() as
+/** `editorRuns: true`: only a worker that runs VS Code chats counts (this computer's own Runback). */
+export function workerStatus(db: Db, opts: { editorRuns?: boolean } = {}): WorkerInfo {
+  const only = opts.editorRuns ? " AND editor_runs = 1" : "";
+  const row = db.prepare(`SELECT * FROM workers WHERE stopped = 0${only} ORDER BY heartbeat_at DESC LIMIT 1`).get() as
     | { id: string; pid: number; heartbeat_at: number }
     | undefined;
   if (!row) return { online: false };

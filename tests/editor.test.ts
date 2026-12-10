@@ -69,7 +69,7 @@ describe("folder snapshots", () => {
     }
   });
 
-  it("carry the agent's unapplied changes forward only for files you didn't touch; never merge", () => {
+  it("carry the agent's unapplied changes forward only for files you didn't touch; never merge", async () => {
     const root = tmpDir("hlab-editor-carry-");
     try {
       const folder = path.join(root, "folder");
@@ -92,7 +92,7 @@ describe("folder snapshots", () => {
       write(folder, "new.txt", "new\r\n");
       const baseline = path.join(root, "turn2", "baseline");
       const workspace = path.join(root, "turn2", "workspace");
-      const r = takeTurnSnapshot({ folder, baseline, workspace, previous: { runId: "prev", baseline: prevBase, workspace: prevWork }, discarded: new Set(["d.js"]) });
+      const r = await takeTurnSnapshot({ folder, baseline, workspace, previous: { runId: "prev", baseline: prevBase, workspace: prevWork }, discarded: new Set(["d.js"]) });
       expect(r.carried.sort()).toEqual(["a.js", "e.js"]);
       expect(r.dropped).toEqual([{ path: "c.js", reason: "you changed this file after the agent's turn" }]);
       expect(r.alreadyApplied).toEqual(["new.txt"]);
@@ -110,7 +110,7 @@ describe("folder snapshots", () => {
     }
   });
 
-  it("don't offer files the agent created where the project's rules say they don't belong", () => {
+  it("don't offer files the agent created where the project's rules say they don't belong", async () => {
     const root = tmpDir("hlab-editor-ignored-");
     try {
       const folder = path.join(root, "folder");
@@ -119,7 +119,7 @@ describe("folder snapshots", () => {
       write(folder, "a.js", "1\n");
       const base = path.join(root, "b");
       const work = path.join(root, "w");
-      takeTurnSnapshot({ folder, baseline: base, workspace: work });
+      await takeTurnSnapshot({ folder, baseline: base, workspace: work });
       write(work, "coverage/report.txt", "x");
       write(work, "a.js", "2\n");
       expect(agentChanges(base, work, folder, true).map((c) => c.path)).toEqual(["a.js"]);

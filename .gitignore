@@ -15,3 +15,6 @@ PROJECT_STATUS.md
 
 # VS Code extension test builds (Milestone 17)
 .vscode-test/
+
+# Packaged VS Code extension (Milestone 21)
+*.vsix

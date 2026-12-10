@@ -4,7 +4,7 @@ import { loadAttachment, requireAttachmentSupport, saveAttachment, validateAttac
 import type { Attachment } from "../core/attachments";
 import path from "node:path";
 import type { AppPaths } from "../config";
-import type { Constraint } from "../core/constraints";
+import { rulesToCarry, type Constraint } from "../core/constraints";
 import { findModelWith } from "../connections/catalog";
 import { ConnectionStore } from "../connections/store";
 import { appendEvent, getRun, TERMINAL_STATUSES, type Db, type RunRow } from "../store/db";
@@ -50,9 +50,12 @@ export function chatHistory(db: Db, id: string): ChatTurn[] {
 
 export function listChats(db: Db) {
   return db.prepare(`
-    SELECT r.id, COALESCE(first.task, r.task) AS title, r.status, r.branch_label
+    SELECT r.id, COALESCE(first.task, r.task) AS title, r.status, r.branch_label,
+      -- Milestone 22: the web app's Chat or Code space, and the VS Code folder of a VS Code chat.
+      CASE WHEN r.source_kind = 'chat' THEN 'chat' ELSE 'code' END AS space, r.source_kind, r.editor_folder
     FROM runs r LEFT JOIN chat_turns t ON t.run_id = r.id LEFT JOIN runs first ON first.id = t.root_id
     WHERE NOT EXISTS (SELECT 1 FROM chat_turns next WHERE next.previous_id = r.id)
+      AND r.alternative_of IS NULL -- Milestone 19: another model's try of a turn is part of that turn's chat
     ORDER BY r.created_at DESC, r.rowid DESC
   `).all();
 }
@@ -75,7 +78,8 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
     // results and internal reasoning stay in their runs) is assembled by the worker when this turn
     // starts, sized for the model that actually answers, reusing the chat's saved summary.
     const task = message;
-    const rules = (JSON.parse(previous.constraints ?? "[]") as Constraint[]).map(c => c.text).join("\n");
+    // Milestone 20: never the folder's locks (each turn gets the locks as they are when it is queued).
+    const rules = rulesToCarry(JSON.parse(previous.constraints ?? "[]") as Constraint[]);
     // Milestone 15: a chat on Auto stays on Auto (each message is routed again, with stickiness);
     // choosing a model makes it manual; choosing "Auto" again turns Auto back on.
     const previousRoute = previous.route ? (JSON.parse(previous.route) as RouteDecision) : null;
@@ -100,7 +104,7 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
     const result = enqueueRun(db, paths, {
       // `source` is ignored for follow-ups: the continuation below (the previous turn's workspace) is used.
       task, rules, source: { kind: "chat" }, modelId: chosen,
-      settings: JSON.parse(previous.settings), commands: editorCommandsOf(previous), autoApprove: editorAutoApproveOf(previous), dataPolicy: policy as never,
+      settings: JSON.parse(previous.settings), commands: editorCommandsOf(previous), autoApprove: editorAutoApproveOf(previous), saveToFolder: editorSavesToFolder(previous), dataPolicy: policy as never,
       // Per message only: never inherited from the previous turn.
       reviewBeforeSave, attachment,
     }, {
@@ -130,7 +134,7 @@ export function sendFollowUp(db: Db, paths: AppPaths, previousId: string, text: 
 }
 
 /** Where the next turn starts: a fresh snapshot of the save folder (Empty-folder projects) or the previous turn's workspace. */
-function continuationSource(previous: RunRow) {
+export function continuationSource(previous: RunRow) {
   if (previous.editor_folder) {
     return { kind: previous.source_kind, dir: previous.editor_folder, label: previous.source_label, note: "VS Code folder: starts from a fresh snapshot of your saved files when this turn begins.", editorFolder: previous.editor_folder };
   }
@@ -151,7 +155,7 @@ function autoFollowUp(db: Db, paths: AppPaths, previous: RunRow, previousRoute: 
   const idleMs = Math.max(0, Date.now() - Date.parse(previous.finished_at ?? previous.created_at));
   const result = enqueueRun(db, paths, {
     task, rules, source: { kind: "chat" }, modelId: "auto",
-    settings: JSON.parse(previous.settings), commands: editorCommandsOf(previous), autoApprove: editorAutoApproveOf(previous), dataPolicy: JSON.parse(previous.data_policy ?? '{"allowedProviders":[]}'),
+    settings: JSON.parse(previous.settings), commands: editorCommandsOf(previous), autoApprove: editorAutoApproveOf(previous), saveToFolder: editorSavesToFolder(previous), dataPolicy: JSON.parse(previous.data_policy ?? '{"allowedProviders":[]}'),
     reviewBeforeSave, attachment,
   }, {
     source: continuationSource(previous),
@@ -317,7 +321,10 @@ export function deleteChat(db: Db, paths: AppPaths, anyTurnId: string): { delete
   const { ids, dirs } = db.transaction(() => {
     if (!getRun(db, anyTurnId)) throw new Error("Chat not found.");
     const turns = chatHistory(db, anyTurnId);
-    const ids = turns.map((t) => t.id);
+    const turnIds = turns.map((t) => t.id);
+    // Milestone 19: other models' tries of its turns ("Try with…" in VS Code) go with the chat.
+    const alts = (db.prepare(`SELECT id FROM runs WHERE alternative_of IN (${turnIds.map(() => "?").join(",")})`).all(...turnIds) as { id: string }[]).map((r) => r.id);
+    const ids = [...turnIds, ...alts];
     const rows = ids.map((id) => getRun(db, id)!);
     const busy = rows.find((r) => ACTIVE_STATUSES.includes(r.status));
     if (busy) throw new Error("A reply in this chat is still running. Stop it first (✕ next to Send), then delete the chat.");
@@ -360,12 +367,17 @@ export function deleteChat(db: Db, paths: AppPaths, anyTurnId: string): { delete
   return { deleted: ids, filesLeft };
 }
 
+/** Milestone 24: a new project from the website keeps saving each turn into its folder (stored by the server, never from a request). */
+export function editorSavesToFolder(previous: RunRow): boolean {
+  return Boolean(previous.editor_folder) && (JSON.parse(previous.settings) as { saveToFolder?: boolean }).saveToFolder === true;
+}
+
 /** VS Code chats keep where their commands run from turn to turn (stored by the server, never from a request). */
-function editorAutoApproveOf(previous: RunRow): boolean {
+export function editorAutoApproveOf(previous: RunRow): boolean {
   return Boolean(previous.editor_folder) && (JSON.parse(previous.settings) as { autoApprove?: boolean }).autoApprove === true;
 }
 
-function editorCommandsOf(previous: RunRow): "computer" | "docker" | undefined {
+export function editorCommandsOf(previous: RunRow): "computer" | "docker" | undefined {
   if (!previous.editor_folder) return undefined;
   const c = (JSON.parse(previous.settings) as { commands?: string }).commands;
   return c === "computer" || c === "docker" ? c : undefined;

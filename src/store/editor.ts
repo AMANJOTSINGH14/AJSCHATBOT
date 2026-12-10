@@ -1,4 +1,4 @@
-import type { EditorSnapshotResult, TestedRecord } from "../core/editorSnapshot";
+import { readManifest, type EditorSnapshotResult, type TestedRecord } from "../core/editorSnapshot";
 import { getRun, type Db, type RunRow } from "./db";
 
 // Milestone 17: small queries for chats from the VS Code extension.
@@ -9,12 +9,36 @@ export function previousTurn(db: Db, runId: string): RunRow | null {
   return link ? (getRun(db, link.previous_id) ?? null) : null;
 }
 
-/** The latest turn at or before `runId` in which the agent worked (re-run-checks turns are skipped). */
+/**
+ * The latest turn at or before `runId` in which the agent worked (re-run-checks turns are skipped).
+ * Milestone 19: if you chose one of that turn's alternatives ("Use this version"), that alternative
+ * is the turn's result: its changes, carry-forward and checks.
+ */
 export function latestAgentTurn(db: Db, runId: string): RunRow | null {
+  const turn = latestAgentTurnOwn(db, runId);
+  return turn?.adopted_alt ? (getRun(db, turn.adopted_alt) ?? turn) : turn;
+}
+
+/** The chat turn itself, ignoring a chosen alternative. */
+export function latestAgentTurnOwn(db: Db, runId: string): RunRow | null {
   for (let r: RunRow | null | undefined = getRun(db, runId); r; r = previousTurn(db, r.id)) {
     if (!r.check_only) return r;
   }
   return null;
+}
+
+/** Milestone 19: the alternatives of an editor turn, oldest first. */
+export function alternativesOf(db: Db, runId: string): RunRow[] {
+  return db.prepare(`SELECT * FROM runs WHERE alternative_of=? ORDER BY created_at, rowid`).all(runId) as RunRow[];
+}
+
+/**
+ * Milestone 18: the newest earlier snapshot of the same folder (any chat) whose baseline still has
+ * its manifest, so the next snapshot can link the files that haven't changed since.
+ */
+export function latestBaselineOf(db: Db, folder: string, exceptRunId: string): string | null {
+  const rows = db.prepare(`SELECT baseline FROM runs WHERE editor_folder=? AND id<>? AND editor_snapshot IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 5`).all(folder, exceptRunId) as { baseline: string }[];
+  return rows.find((r) => readManifest(r.baseline, "baseline"))?.baseline ?? null;
 }
 
 export function discardsOf(db: Db, runId: string): Set<string> {

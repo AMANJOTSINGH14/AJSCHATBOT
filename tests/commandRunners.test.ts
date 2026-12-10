@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -202,6 +203,18 @@ describe("naming a program on Windows (cmd.exe)", () => {
 });
 
 const serverJs = "require('http').createServer((q,r)=>r.end('hello-from-server')).listen(Number(process.argv[2]),()=>console.log('listening on '+process.argv[2]))\n";
+// A port the OS says is free. A random one can fall in a range Windows reserves (Hyper-V / Docker),
+// where listening fails at once.
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, () => {
+      const port = (srv.address() as net.AddressInfo).port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
 const fetchJs = "fetch('http://127.0.0.1:'+process.argv[2]).then(r=>r.text()).then(t=>console.log(t),e=>{console.log('DOWN');})\n";
 
 describe("programs that keep running (servers)", () => {
@@ -209,7 +222,7 @@ describe("programs that keep running (servers)", () => {
     const host = new HostSandbox();
     fs.writeFileSync(path.join(ws, "server.js"), serverJs);
     fs.writeFileSync(path.join(ws, "fetch.js"), fetchJs);
-    const port = 40000 + Math.floor(Math.random() * 20000);
+    const port = await freePort();
     const st = await host.startBackground(`node server.js ${port}`, opts);
     expect(st.running).toBe(true);
     expect(st.stdout).toMatch(new RegExp(`listening on ${port}`));
@@ -219,11 +232,12 @@ describe("programs that keep running (servers)", () => {
     expect(stopped!.running).toBe(false);
     expect((await host.runShell(`node fetch.js ${port}`, opts)).stdout.trim()).toBe("DOWN");
     // dispose (end of reply) stops whatever is still running
-    const second = await host.startBackground(`node server.js ${port + 1}`, opts);
+    const port2 = await freePort();
+    const second = await host.startBackground(`node server.js ${port2}`, opts);
     expect(second.running).toBe(true);
     await host.dispose();
     expect((await host.background(second.id, false))!.running).toBe(false);
-    expect((await host.runShell(`node fetch.js ${port + 1}`, opts)).stdout.trim()).toBe("DOWN");
+    expect((await host.runShell(`node fetch.js ${port2}`, opts)).stdout.trim()).toBe("DOWN");
   }, 60_000);
   it("a program that exits at once is reported as exited, with its output", async () => {
     const host = new HostSandbox();

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import * as vscode from "vscode";
 import { estimateTokens } from "./applyRules";
+import { terminalChipDefault, terminalChipLabel, terminalChipText, type TerminalRun } from "./terminalText";
 import type { ChipView } from "./viewState";
 
 // Milestone 17: editor context you can attach to a message. Each chip shows an ESTIMATED token count
@@ -33,7 +34,7 @@ function gitDiff(folder: string): Promise<string | null> {
   });
 }
 
-export async function gatherChips(folder: string, enabled: Map<string, boolean>): Promise<Chip[]> {
+export async function gatherChips(folder: string, enabled: Map<string, boolean>, terminal: TerminalRun | null = null): Promise<Chip[]> {
   const chips: Chip[] = [];
   const editor = vscode.window.activeTextEditor;
   const doc = editor?.document;
@@ -63,6 +64,8 @@ export async function gatherChips(folder: string, enabled: Map<string, boolean>)
     if (problems.length >= 50) break;
   }
   if (problems.length) add({ id: "problems", kind: "problems", label: `Problems (${problems.length})`, text: `Problems reported by VS Code:\n${problems.join("\n")}` }, false);
+  // Milestone 21: the last terminal command (shell integration), on by default after a recent failure.
+  if (terminal) add({ id: "terminal", kind: "terminal", label: terminalChipLabel(terminal), text: terminalChipText(terminal) }, terminalChipDefault(terminal));
   const diff = await gitDiff(folder);
   if (diff && diff.trim()) {
     const cut = diff.length > MAX_GIT_CHARS ? `${diff.slice(0, MAX_GIT_CHARS)}\n…(cut)` : diff;

@@ -1,10 +1,13 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runTests } from "@vscode/test-electron";
 import { CREDENTIAL_ENV_VARS } from "../../src/env";
+import { hostedService } from "../../src/hosted/service";
 
 // Milestone 17: `npm run ext:test`. Real VS Code, real Runback (server + worker as separate
 // processes, temp data folder, free port, no API keys, scripted $0 models), real Docker checks.
@@ -34,6 +37,46 @@ function makeProject(): string {
   return fs.realpathSync.native(dir);
 }
 
+/**
+ * Milestone 23: a test Runback website (this process, temp folder, scripted models, $0) for
+ * "Runback: Link to Runback web". One account signs up and asks for a link code, as a person would
+ * on the website; the suite links with it and checks the website's list of that account's computers.
+ */
+async function testWebsite() {
+  const origin = "https://runback-web.test";
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rb-ext-site-"));
+  fs.writeFileSync(path.join(dir, "index.html"), "<html><head></head><body></body></html>");
+  const site = hostedService({
+    directory: path.join(dir, "hosted"),
+    webDir: dir,
+    origin,
+    models: ["mock-chat-v1"],
+    limits: { userDailyUsd: 1, serviceUsd: 1, parallel: 1, callsPerMinute: 60 },
+    adminEmail: "owner@runback-web.test",
+    link: { onlineMs: 5000, maxWaitMs: 1000 },
+  });
+  const server = site.app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const email = "person@runback-web.test";
+  const r = await fetch(`${address}/account/signup`, { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ email, password: "a good password" }) });
+  const cookie = r.headers.get("set-cookie")?.match(/(__Host-runback=[\w-]+)/)?.[1];
+  if (!cookie) throw new Error(`test website: sign-up failed (${r.status})`);
+  const html = await (await fetch(`${address}/`, { headers: { cookie } })).text();
+  const account = JSON.parse(html.match(/window\.runbackAccount=(.*?);<\/script>/)![1]).id as string;
+  const c = await fetch(`${address}/api/link/codes`, { method: "POST", headers: { origin, cookie, "X-Runback-Account": account } });
+  const { code } = (await c.json()) as { code: string };
+  if (c.status !== 201 || !code) throw new Error(`test website: no link code (${c.status})`);
+  const env = { RUNBACK_TEST_WEB: address, RUNBACK_TEST_WEB_ORIGIN: origin, RUNBACK_TEST_WEB_COOKIE: cookie, RUNBACK_TEST_WEB_ACCOUNT: account, RUNBACK_TEST_WEB_EMAIL: email, RUNBACK_TEST_WEB_CODE: code };
+  return {
+    env,
+    close: async () => {
+      server.close();
+      await site.close();
+    },
+  };
+}
+
 async function main() {
   console.log("[ext-test] building the extension…");
   execFileSync(process.execPath, [path.join(extensionPath, "build.mjs")], { cwd: repoRoot, stdio: "inherit" });
@@ -56,6 +99,8 @@ async function main() {
   for (let i = 0; i < 300 && !fs.existsSync(engineFile); i++) await sleep(100);
   if (!fs.existsSync(engineFile)) throw new Error(`Runback didn't start; see ${logFile}`);
   console.log(`[ext-test] Runback is running (data: ${dataDir}, log: ${logFile})`);
+  const website = await testWebsite();
+  console.log(`[ext-test] test Runback website: ${website.env.RUNBACK_TEST_WEB}`);
 
   const workspace = makeProject();
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "rb-ext-user-"));
@@ -93,6 +138,7 @@ async function main() {
         RUNBACK_TEST_WORKER_PID: String(worker.pid ?? ""),
         RUNBACK_TEST_WORKSPACE: workspace,
         RUNBACK_TEST_SCREENSHOTS: shots,
+        ...website.env,
       },
     });
   } catch (err) {
@@ -101,6 +147,7 @@ async function main() {
   } finally {
     stop();
     if (watcher) clearInterval(watcher);
+    await website.close().catch(() => undefined);
   }
   console.log(`[ext-test] engine log: ${logFile}`);
   if (shots) console.log(`[ext-test] screenshots: ${shots}`);

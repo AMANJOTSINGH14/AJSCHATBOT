@@ -58,7 +58,7 @@ export class ScriptedMockProvider implements ModelProvider {
 
   async complete(request: ModelRequest, options?: CallOptions): Promise<ModelResponse> {
     this.received.push(structuredClone(request));
-    if (this.delayMs > 0) await abortableDelay(this.delayMs, options?.signal);
+    if (this.delayMs > 0 && !options?.onText) await abortableDelay(this.delayMs, options?.signal);
     const inputText = request.messages.map(messageText).join("\n");
     if (this.rejectAboveTokens !== undefined && estimateTokens(inputText) > this.rejectAboveTokens) {
       throw new ProviderError(`prompt is too long: ${estimateTokens(inputText)} tokens > ${this.rejectAboveTokens} maximum`, "context_overflow", 400);
@@ -72,6 +72,16 @@ export class ScriptedMockProvider implements ModelProvider {
     const prefix = ctx.session > 1 ? `mock_call_s${ctx.session}_` : "mock_call_";
     const toolCalls: ToolCall[] = (step.toolCalls ?? []).map((c, i) => ({ ...c, id: `${prefix}${ctx.step}_${i + 1}` }));
     const outputText =(step.text ?? "") + JSON.stringify(toolCalls);
+    if (options?.onText) {
+      // Milestone 18: stream the scripted text word by word, spread over the mock's delay.
+      const pieces = step.text ? (step.text.match(/\S+\s*|\s+/g) ?? [step.text]) : [];
+      if (!pieces.length && this.delayMs > 0) await abortableDelay(this.delayMs, options.signal);
+      for (const piece of pieces) {
+        if (this.delayMs > 0) await abortableDelay(this.delayMs / pieces.length, options.signal);
+        else await new Promise((r) => setImmediate(r));
+        options.onText(piece);
+      }
+    }
     return {
       text: step.text ?? "",
       toolCalls,

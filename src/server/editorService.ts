@@ -3,8 +3,12 @@ import path from "node:path";
 import type { AppPaths } from "../config";
 import { agentChanges, compareWithTested, diskState, isBinaryFile, listFolderFiles, type EditorSnapshotResult, type TestedRecord } from "../core/editorSnapshot";
 import { appendEvent, getRun, insertRun, listEvents, TERMINAL_STATUSES, type Db, type RunRow } from "../store/db";
-import { addDiscards, discardsOf, latestAgentTurn, snapshotOf, testedOf } from "../store/editor";
+import { addDiscards, discardsOf, latestAgentTurn, latestBaselineOf, snapshotOf, testedOf } from "../store/editor";
 import { decideApproval, getApproval, listApprovals, STALE_AFTER_MS, workerStatus } from "../store/queue";
+import { liveTextOf } from "../store/liveText";
+import { listLocks, lockFor } from "../store/locks";
+import type { Constraint } from "../core/constraints";
+import { getChatImport } from "./contextService";
 import { chatHistory, listQueue } from "./chat";
 import { enqueueRun, newRunId, planRoute } from "./runService";
 
@@ -18,16 +22,16 @@ export class EditorError extends Error {
   }
 }
 
-const exclude = (paths: AppPaths) => [paths.dataDir];
+export const exclude = (paths: AppPaths) => [paths.dataDir];
 
-function realFolder(folder: unknown): string {
+export function realFolder(folder: unknown): string {
   const raw = typeof folder === "string" ? folder.trim() : "";
   if (!raw || !path.isAbsolute(raw)) throw new EditorError("Send the folder as an absolute path.");
   if (!fs.existsSync(raw) || !fs.statSync(raw).isDirectory()) throw new EditorError(`Folder not found: ${raw}`, 404);
   return fs.realpathSync.native(raw);
 }
 
-function chatTurns(db: Db, id: string) {
+export function chatTurns(db: Db, id: string) {
   const run = getRun(db, id);
   if (!run) throw new EditorError("Chat not found.", 404);
   const turns = chatHistory(db, id);
@@ -38,10 +42,17 @@ function chatTurns(db: Db, id: string) {
 }
 
 /** How big a snapshot of this folder is (shown before sending; large folders get a warning). */
+/**
+ * Milestone 18: above this many project files the panel says turns will start slowly. Measured on
+ * this PC (docs/VSCODE.md) at 5,000 files with the worker's 16 file threads: a later turn's snapshot
+ * 6.1–6.7 s (it links your unchanged files but still makes the agent's own copy), the first 14.9–16.5 s.
+ */
+export const LARGE_FOLDER_FILES = 5000;
+
 export function folderInfo(paths: AppPaths, folder: unknown) {
   const real = realFolder(folder);
   const listing = listFolderFiles(real, { exclude: exclude(paths) });
-  return { folder: real, files: listing.files.length, bytes: listing.bytes, git: listing.git, skippedLinks: listing.skippedLinks.length, largeAbove: 2000, large: listing.files.length > 2000 };
+  return { folder: real, files: listing.files.length, bytes: listing.bytes, git: listing.git, skippedLinks: listing.skippedLinks.length, largeAbove: LARGE_FOLDER_FILES, large: listing.files.length > LARGE_FOLDER_FILES };
 }
 
 /** This folder's VS Code chats, newest first. */
@@ -49,7 +60,7 @@ export function listEditorChats(db: Db, folder: unknown) {
   const real = realFolder(folder);
   const roots = db.prepare(`
     SELECT r.id, r.task AS title, r.created_at FROM runs r
-    WHERE r.editor_folder = ? COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM chat_turns t WHERE t.run_id = r.id)
+    WHERE r.editor_folder = ? COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM chat_turns t WHERE t.run_id = r.id) AND r.alternative_of IS NULL
     ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100
   `).all(real) as { id: string; title: string; created_at: string }[];
   return roots.map((r) => {
@@ -67,15 +78,42 @@ export function startEditorChat(db: Db, paths: AppPaths, body: Record<string, un
     source: { kind: "path", path: folder, editor: true },
     modelId: String(body.modelId || "auto"),
     incognito: body.incognito === true,
+    // Milestone 21: "Fix with Runback" (routed as light work on Auto).
+    quickFix: body.quickFix === true,
+    // Milestone 20: "Branch from here" starts the chat with the conversation before that message.
+    ...(importedSnapshot(body.importedContext) ? { importedContext: { snapshotId: importedSnapshot(body.importedContext) } } : {}),
     commands: commandsChoice(body.commands),
     autoApprove: body.autoApprove === true,
+    // Milestone 24: a new project started from the website (the link command sets it).
+    saveToFolder: body.saveToFolder === true,
+    // Milestone 22: the Agent picker (Auto / One agent / Team).
+    settings: { orchestration: agentChoice(body.orchestration) },
   });
   return { runId: started.runId, modelId: started.route.modelId };
 }
 
+/** Milestone 22: "auto" (Runback decides), "direct" (one agent) or "team" (planner, coder ∥ test writer, reviewer). */
+export function agentChoice(v: unknown): "auto" | "direct" | "team" {
+  return v === "direct" || v === "team" ? v : "auto";
+}
+
+/** The chat's Agent choice from its next message on (a reply that's running keeps the one it started with). */
+export function setEditorAgent(db: Db, id: string, value: unknown) {
+  if (value !== "auto" && value !== "direct" && value !== "team") throw new EditorError('orchestration must be "auto", "direct" or "team"', 400);
+  const { latest } = chatTurns(db, id);
+  const settings = { ...JSON.parse(latest.settings), orchestration: value };
+  db.prepare(`UPDATE runs SET settings=? WHERE id=?`).run(JSON.stringify(settings), latest.id);
+  return { orchestration: value };
+}
+
+function importedSnapshot(v: unknown): number | null {
+  const id = v && typeof v === "object" ? Number((v as { snapshotId?: unknown }).snapshotId) : NaN;
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
 /** Which model a new chat's first message would use, why, and its estimated cost. Nothing is sent anywhere. */
 export function previewEditorRoute(db: Db, paths: AppPaths, body: Record<string, unknown>) {
-  const { decision } = planRoute(db, paths, { task: String(body.message ?? "") || "(empty)", source: { kind: "path", path: realFolder(body.folder), editor: true }, modelId: String(body.modelId || "auto") });
+  const { decision } = planRoute(db, paths, { task: String(body.message ?? "") || "(empty)", source: { kind: "path", path: realFolder(body.folder), editor: true }, modelId: String(body.modelId || "auto"), quickFix: body.quickFix === true });
   return { modelId: decision.modelId, mode: decision.mode, tier: decision.tier, explanation: decision.explanation, estimate: decision.estimate, needsConnection: Boolean(decision.needsConnection) };
 }
 
@@ -89,9 +127,12 @@ function testedSummary(run: RunRow | null, record: TestedRecord | null) {
  * "Re-run checks on my files" turn. An agent turn without checks → not tested (never an older result).
  */
 function currentTested(db: Db, latest: RunRow): { run: RunRow; record: TestedRecord } | null {
+  // Milestone 19: a turn whose alternative you use was tested as that alternative.
+  const effective = (r: RunRow) => (r.adopted_alt ? (getRun(db, r.adopted_alt) ?? r) : r);
   for (let r: RunRow | undefined = latest; r; ) {
-    const record = testedOf(r);
-    if (record && r.status !== "cancelled") return { run: r, record };
+    const e = effective(r);
+    const record = testedOf(e);
+    if (record && e.status !== "cancelled") return { run: e, record };
     if (!r.check_only) return null; // the agent's latest work has no checks
     const link = db.prepare(`SELECT previous_id FROM chat_turns WHERE run_id=?`).get(r.id) as { previous_id: string } | undefined;
     r = link ? getRun(db, link.previous_id) : undefined;
@@ -129,6 +170,7 @@ export function editorChatView(db: Db, id: string) {
   const { root, turns, latest } = chatTurns(db, id);
   const agent = latestAgentTurn(db, latest.id);
   const tested = currentTested(db, latest);
+  const background = getChatImport(db, root.id);
   return {
     id: root.id,
     folder: root.editor_folder,
@@ -140,10 +182,18 @@ export function editorChatView(db: Db, id: string) {
     latestId: latest.id,
     commands: (JSON.parse(latest.settings).commands ?? "sandbox") as "sandbox" | "computer" | "docker",
     autoApprove: JSON.parse(latest.settings).autoApprove === true,
+    // Milestone 22: the Agent picker for the next message.
+    orchestration: agentChoice(JSON.parse(latest.settings).orchestration),
     agentTurnId: agent?.id ?? null,
     totalCostUsd: turns.reduce((s, t) => s + (t.cost_usd || 0), 0),
     queue: listQueue(db, latest.id),
     tested: testedSummary(tested?.run ?? null, tested?.record ?? null),
+    // Milestone 20: the rules this chat's messages set (pinned for every turn). The folder's locks come from /api/editor/locks.
+    rules: (JSON.parse(latest.constraints ?? "[]") as Constraint[])
+      .filter((c) => c.source !== "lock")
+      .map((c) => ({ id: c.id, text: c.text, kind: c.kind, paths: c.paths, enforcement: c.enforcement, notes: c.notes })),
+    // Milestone 20: the conversation this chat started from ("Branch from here", or an imported context).
+    background: background ? { title: background.title, covers: background.covers, tokens: background.tokens, source: background.source, sourceChatId: background.source_chat_id } : null,
   };
 }
 
@@ -172,6 +222,8 @@ export function editorProgress(db: Db, runId: string, afterSeq: number) {
       checkOnly: Boolean(run.check_only),
     },
     events: listEvents(db, runId, afterSeq),
+    // Milestone 18: the reply text the model is writing right now (also for clients that poll).
+    liveText: TERMINAL_STATUSES.includes(run.status) ? null : liveTextOf(db, runId),
     // What the agent is waiting for you to decide (approve or deny in the panel).
     approvals: listApprovals(db, runId)
       .filter((a) => a.status === "pending")
@@ -198,12 +250,16 @@ export function decideEditorApproval(db: Db, runId: string, approvalId: number, 
 export function editorChanges(db: Db, paths: AppPaths, id: string) {
   const { root, latest } = chatTurns(db, id);
   const agent = latestAgentTurn(db, latest.id);
-  const folder = root.editor_folder!;
   if (!agent) return { runId: null, status: latest.status, applyAllowed: false, files: [] };
+  return changesOfRun(db, paths, agent, root.editor_folder!, TERMINAL_STATUSES.includes(latest.status) && TERMINAL_STATUSES.includes(agent.status));
+}
+
+/** One version's changes (a turn, or another model's try of it: Milestone 19), with the state of each file in your folder. */
+export function changesOfRun(db: Db, paths: AppPaths, agent: RunRow, folder: string, applyAllowed: boolean) {
   const snap = snapshotOf(agent) as EditorSnapshotResult | null;
-  const applyAllowed = TERMINAL_STATUSES.includes(latest.status) && TERMINAL_STATUSES.includes(agent.status);
   if (!snap) return { runId: agent.id, status: agent.status, applyAllowed: false, files: [] };
   const discarded = discardsOf(db, agent.id);
+  const locks = listLocks(db, folder);
   const files = agentChanges(agent.baseline, agent.workspace, folder, snap.git, { exclude: exclude(paths) })
     .filter((c) => !discarded.has(c.path))
     .map((c) => {
@@ -215,6 +271,8 @@ export function editorChanges(db: Db, paths: AppPaths, id: string) {
         binary,
         size: c.agentKey !== null ? fs.statSync(inAgent).size : 0,
         carried: snap.carried.includes(c.path),
+        // Milestone 20: locked for the agent since: Apply skips it.
+        locked: Boolean(lockFor(locks, c.path)),
         disk: diskState(path.join(folder, ...c.path.split("/")), c),
         agentPath: c.agentKey !== null ? inAgent : null,
       };
@@ -241,7 +299,7 @@ export function editorFile(db: Db, runId: string, rel: unknown, side: unknown): 
   return fs.readFileSync(file);
 }
 
-function requireIdle(db: Db, latest: RunRow) {
+export function requireIdle(db: Db, latest: RunRow) {
   if (!TERMINAL_STATUSES.includes(latest.status)) throw new EditorError("A reply in this chat is still running. Wait for it (or stop it) first.", 409);
   const waiting = db.prepare(`SELECT 1 FROM chat_queue WHERE root_id=(SELECT COALESCE((SELECT root_id FROM chat_turns WHERE run_id=?), ?)) AND status='waiting'`).get(latest.id, latest.id);
   if (waiting) throw new EditorError("A queued message is about to start. Wait for it first.", 409);
@@ -266,7 +324,7 @@ export function compareTested(db: Db, paths: AppPaths, id: string, overrides: un
   const tested = currentTested(db, latest);
   if (!tested) return { tested: null, comparison: null };
   const ov = overrides && typeof overrides === "object" ? Object.fromEntries(Object.entries(overrides as Record<string, unknown>).map(([k, v]) => [safeRel(k), typeof v === "string" ? v : null])) : undefined;
-  const comparison = compareWithTested(root.editor_folder!, tested.record.files, { exclude: exclude(paths), overrides: ov });
+  const comparison = compareWithTested(root.editor_folder!, tested.record.files, { exclude: exclude(paths), overrides: ov, knownFrom: latestBaselineOf(db, root.editor_folder!, "") ?? undefined });
   return { tested: testedSummary(tested.run, tested.record), comparison };
 }
 

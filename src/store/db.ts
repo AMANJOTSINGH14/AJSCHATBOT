@@ -7,7 +7,7 @@ import type { RunEvent } from "../core/harness";
 
 export type Db = Database.Database;
 
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 23;
 
 export const TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "step_limit", "time_limit", "budget_exceeded", "checks_failed"];
 
@@ -88,6 +88,10 @@ export interface RunRow {
   check_only: number;
   /** Milestone 17: JSON TestedRecord: exactly which file versions the turn's final checks ran on. */
   tested: string | null;
+  /** Milestone 19: this run is an alternative of that editor turn (same message and starting files, another model). Not a chat turn. */
+  alternative_of: string | null;
+  /** Milestone 19: on an editor turn, the alternative you chose to use instead (null = the turn's own result). */
+  adopted_alt: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -374,6 +378,78 @@ function migrate(db: Db): void {
     )`);
     db.exec(`CREATE INDEX IF NOT EXISTS runs_editor_folder ON runs(editor_folder)`);
     db.pragma("user_version = 19");
+  }).immediate();
+  // Milestone 18: the reply text a model is writing right now (display only; one row per run, deleted when the run ends).
+  if (version < 20) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS live_text (
+      run_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      text TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`);
+    db.pragma("user_version = 20");
+  }).immediate();
+  // Milestone 19 (VS Code): a second opinion from a model you pick (one review per diff AND reviewer;
+  // '' = the turn's own model, as before), and alternatives of a turn on another model.
+  if (version < 21) db.transaction(() => {
+    db.exec(`CREATE TABLE change_reviews_v21 (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL REFERENCES runs(id),
+      diff_hash TEXT NOT NULL,
+      trigger TEXT NOT NULL,
+      source TEXT,
+      status TEXT NOT NULL,
+      verdict TEXT,
+      effective TEXT,
+      explanation TEXT,
+      evidence TEXT,
+      notes TEXT,
+      files TEXT,
+      model_id TEXT,
+      calls INTEGER NOT NULL DEFAULT 0,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      error TEXT,
+      worker_id TEXT,
+      created_at TEXT NOT NULL,
+      finished_at TEXT,
+      reviewer TEXT NOT NULL DEFAULT '',
+      UNIQUE(run_id, diff_hash, reviewer)
+    )`);
+    db.exec(`INSERT INTO change_reviews_v21 (id, run_id, diff_hash, trigger, source, status, verdict, effective, explanation, evidence, notes, files, model_id, calls, input_tokens, output_tokens, cost_usd, error, worker_id, created_at, finished_at)
+             SELECT id, run_id, diff_hash, trigger, source, status, verdict, effective, explanation, evidence, notes, files, model_id, calls, input_tokens, output_tokens, cost_usd, error, worker_id, created_at, finished_at FROM change_reviews`);
+    db.exec(`DROP TABLE change_reviews`);
+    db.exec(`ALTER TABLE change_reviews_v21 RENAME TO change_reviews`);
+    const cols = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has("alternative_of")) db.exec(`ALTER TABLE runs ADD COLUMN alternative_of TEXT`);
+    if (!cols.has("adopted_alt")) db.exec(`ALTER TABLE runs ADD COLUMN adopted_alt TEXT`);
+    db.exec(`CREATE INDEX IF NOT EXISTS runs_alternative_of ON runs(alternative_of)`);
+    db.pragma("user_version = 21");
+  }).immediate();
+  // Milestone 20 (VS Code): files and folders locked for the agent, per folder; and a context export
+  // cut at an earlier turn ("Branch from here").
+  if (version < 22) db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS editor_locks (
+      folder TEXT NOT NULL COLLATE NOCASE,
+      path TEXT NOT NULL COLLATE NOCASE,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (folder, path)
+    )`);
+    const cols = new Set((db.prepare("PRAGMA table_info(context_snapshots)").all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has("upto_turn_id")) db.exec(`ALTER TABLE context_snapshots ADD COLUMN upto_turn_id TEXT`);
+    db.pragma("user_version = 22");
+  }).immediate();
+  // Milestone 22 (web Code): which workers run VS Code chats (the hosted service's worker doesn't),
+  // and which folders VS Code has open right now (the extension reports them while connected).
+  if (version < 23) db.transaction(() => {
+    const cols = new Set((db.prepare("PRAGMA table_info(workers)").all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has("editor_runs")) db.exec(`ALTER TABLE workers ADD COLUMN editor_runs INTEGER NOT NULL DEFAULT 1`);
+    db.exec(`CREATE TABLE IF NOT EXISTS editor_presence (
+      folder TEXT PRIMARY KEY COLLATE NOCASE,
+      last_seen INTEGER NOT NULL
+    )`);
+    db.pragma("user_version = 23");
   }).immediate();
 }
 

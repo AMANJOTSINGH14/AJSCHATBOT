@@ -68,8 +68,22 @@ export class OpenAIProvider implements ModelProvider {
     if (!this.opts.apiKey) throw new ProviderError("OPENAI_API_KEY is not set on the backend.", "unavailable");
     let response: OpenAI.Responses.Response;
     try {
-      response = await this.client.responses.create(this.buildParams(request), { signal: options?.signal });
+      if (options?.onText) {
+        // Milestone 18: streamed only when someone shows the text live; same request otherwise.
+        const stream = await this.client.responses.create({ ...this.buildParams(request), stream: true }, { signal: options.signal });
+        let final: OpenAI.Responses.Response | undefined;
+        for await (const event of stream) {
+          if (event.type === "response.output_text.delta") options.onText(event.delta);
+          else if (event.type === "response.completed" || event.type === "response.incomplete") final = event.response;
+          else if (event.type === "response.failed") throw new ProviderError(`OpenAI: ${event.response.error?.message ?? "the request failed"} (${event.response.error?.code ?? "unknown"})`, "fatal");
+        }
+        if (!final) throw new ProviderError("The stream ended without response.completed; nothing was used.", "retryable");
+        response = final;
+      } else {
+        response = await this.client.responses.create(this.buildParams(request), { signal: options?.signal });
+      }
     } catch (err) {
+      if (err instanceof ProviderError) throw err;
       throw mapOpenAIError(err);
     }
     return fromOpenAIResponse(response, this.modelId, this.opts.maxOutputTokens);
@@ -84,7 +98,8 @@ export class OpenAIProvider implements ModelProvider {
     try {
       const stream = await client.responses.create({ ...params, stream: true }, { signal: options?.signal });
       for await (const event of stream) {
-        if (event.type === "response.completed" || event.type === "response.incomplete") final = event.response;
+        if (event.type === "response.output_text.delta") options?.onText?.(event.delta);
+        else if (event.type === "response.completed" || event.type === "response.incomplete") final = event.response;
         else if (event.type === "response.failed") {
           const e = event.response.error;
           throw planError(e?.code ?? "unknown", undefined, e?.message ?? "The request failed.");

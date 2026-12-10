@@ -415,7 +415,8 @@ function routeTiered(
   // ---- explanation pieces --------------------------------------------------------
   const scoreText = `${TIER_LABEL[d.tier]} by the rules (score ${d.score}${d.signals.length ? `: ${d.signals.map((s) => (s.points ? `${s.label} ${signed(s.points)}` : s.label)).join(", ")}` : ": no signals"})`;
   const parts: string[] = [`This looks like ${d.workType}: ${scoreText}.`];
-  if (d.intent) parts.push(`You asked for ${d.intent === "heavy" ? "depth" : "a quick answer"}, so it is ${TIER_LABEL[d.tier]}.`);
+  if (d.intent && d.signals.some((s) => s.id === "quick_fix")) parts.push(`It is a quick fix of one reported problem (Fix with Runback), so it is ${TIER_LABEL[d.tier]}.`);
+  else if (d.intent) parts.push(`You asked for ${d.intent === "heavy" ? "depth" : "a quick answer"}, so it is ${TIER_LABEL[d.tier]}.`);
   if (tieBreak?.state === "pending") parts.push(`The rules found nothing to go on, so a small model will judge this message just before the turn starts; until then it is planned as ${TIER_LABEL[base]}.`);
   if (tieBreak?.state === "done") parts.push(`The rules found nothing to go on, so a small model (${tieBreak.modelId}) judged it ${TIER_LABEL[tieBreak.tier!]}.`);
   if (target !== base) parts.push(`Your Auto preference (${PREF_LABEL[preference]}) moves it ${tierIndex(target) > tierIndex(base) ? "up" : "down"} to ${TIER_LABEL[target]}.`);

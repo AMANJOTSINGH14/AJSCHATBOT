@@ -3,6 +3,7 @@
 // Everything lives in the user's own database: on the hosted site every person has their own file.
 
 import { isCategory, termHits, type EntryLike, type MemoryCategory, type MemoryConfig, type PastChatHit } from "../core/memory";
+import { chatRootOf } from "./chatSummary";
 import type { Db, RunRow } from "./db";
 
 export type Scope = "user" | `project:${string}`;
@@ -208,10 +209,8 @@ export function projectKeyOf(run: Pick<RunRow, "source_kind" | "source_label">):
   return run.source_kind === "chat" ? null : `${run.source_kind}:${run.source_label}`;
 }
 
-export function chatRootOf(db: Db, runId: string): string {
-  const row = db.prepare(`SELECT root_id FROM chat_turns WHERE run_id=?`).get(runId) as { root_id: string } | undefined;
-  return row?.root_id ?? runId;
-}
+/** One definition for the whole app (an alternative of a turn belongs to that turn's chat). */
+export { chatRootOf };
 
 export function getChatMemory(db: Db, rootId: string): ChatMemoryRow | undefined {
   return db.prepare(`SELECT * FROM chat_memory WHERE root_id=?`).get(rootId) as ChatMemoryRow | undefined;
@@ -232,12 +231,16 @@ export const isIncognito = (db: Db, rootId: string) => getChatMemory(db, rootId)
 // Past-chat search (SQLite FTS5)
 // ---------------------------------------------------------------------------------
 
-/** Makes a finished turn searchable (its message + the reply). Incognito chats and comparison branches are never indexed. */
+/**
+ * Makes a finished turn searchable (its message + the reply). Incognito chats and comparison branches are never indexed.
+ * Milestone 19: an alternative of a turn isn't indexed by itself; once you use it, the turn is indexed with its reply.
+ */
 export function indexTurn(db: Db, runId: string): void {
-  const run = db.prepare(`SELECT id, task, final_text, source_kind, source_label, comparison_id, created_at FROM runs WHERE id=?`).get(runId) as
-    | (Pick<RunRow, "id" | "task" | "final_text" | "source_kind" | "source_label" | "comparison_id" | "created_at">)
+  const run = db.prepare(`SELECT r.id, r.task, COALESCE(alt.final_text, r.final_text) AS final_text, r.source_kind, r.source_label, r.comparison_id, r.alternative_of, r.created_at
+    FROM runs r LEFT JOIN runs alt ON alt.id = r.adopted_alt WHERE r.id=?`).get(runId) as
+    | (Pick<RunRow, "id" | "task" | "final_text" | "source_kind" | "source_label" | "comparison_id" | "alternative_of" | "created_at">)
     | undefined;
-  if (!run || run.comparison_id) return;
+  if (!run || run.comparison_id || run.alternative_of) return;
   const root = chatRootOf(db, runId);
   if (isIncognito(db, root)) return;
   const message = (db.prepare(`SELECT message FROM chat_turns WHERE run_id=?`).get(runId) as { message: string } | undefined)?.message ?? run.task;

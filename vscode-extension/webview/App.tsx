@@ -1,6 +1,13 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChatAnswer } from "../../src/web/ChatAnswer";
-import type { ViewAction, ViewState } from "../src/viewState";
+import type { AgentChoice, ViewAction, ViewState } from "../src/viewState";
+
+// Milestone 22: the Agent picker (the web app's Code space has the same one).
+const AGENT_HELP: Record<AgentChoice, string> = {
+  auto: "Auto: Runback decides. Here commands run on your computer or in Docker, so that is one agent (two would ask you twice for the same commands).",
+  direct: "One agent does the whole task.",
+  team: "Team: a planner, a coder and a test writer in parallel, a reviewer, and at most one repair. More model calls; two agents may ask you about commands.",
+};
 
 // Milestone 17: the chat panel. It renders the state the extension host sends and posts actions back.
 // It never talks to Runback itself (no token, no network: see the Content-Security-Policy).
@@ -33,6 +40,8 @@ export class PanelErrorBoundary extends Component<{ children: ReactNode }, { err
 
 const CONTEXT_MARK = "\n\n---\nContext attached from the editor";
 const ACTIVE = ["queued", "running", "awaiting_approval"];
+/** Finished for good (a paused run still waits for you). */
+const ENDED = ["succeeded", "failed", "checks_failed", "cancelled", "step_limit", "time_limit", "budget_exceeded"];
 
 function seconds(fromIso: string | null | undefined, now: number): string {
   if (!fromIso) return "";
@@ -63,6 +72,10 @@ export function App() {
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
   }, [state?.chat?.turns.length, state?.live?.lines.length]);
+  // Milestone 20: "Branch from here" puts that message in the box to edit.
+  useEffect(() => {
+    if (state?.prefill) setDraft(state.prefill.text);
+  }, [state?.prefill?.seq]);
 
   if (!state) return <div className="pad muted">Loading…</div>;
   const s = state;
@@ -92,12 +105,17 @@ export function App() {
       </header>
       {s.folderInfo?.large && (
         <div className="warn">
-          This folder has {s.folderInfo.files} project files (more than {s.folderInfo.largeAbove}). Each turn copies them all, so turns start slowly until faster sync arrives (Milestone 18).
+          This folder has {s.folderInfo.files} project files (more than {s.folderInfo.largeAbove}). The first turn copies them all; later turns reuse the files you didn't change but still make the agent's own copy, so each turn takes several seconds to start.
         </div>
       )}
 
       <main className="transcript">
         {!s.chat && <p className="muted">Ask about {s.folder ? s.folder.split(/[\\/]/).pop() : "this folder"}. Runback works on a copy of your saved files; nothing changes in your folder until you press Apply.</p>}
+        {s.chat?.background && (
+          <div className="note">
+            Started with background from another chat: {s.chat.background.covers} of “{s.chat.background.title.split(CONTEXT_MARK)[0].slice(0, 80)}” (~{s.chat.background.tokens} tokens).
+          </div>
+        )}
         {s.chat?.turns.map((t) => (
           <section key={t.id} className="turn">
             <div className="you">{t.checkOnly ? <em>Re-run checks on my saved files</em> : t.message.split(CONTEXT_MARK)[0]}</div>
@@ -118,6 +136,9 @@ export function App() {
             )}
             {t.error && <div className="err">{t.error}</div>}
             {t.pausedReason && <div className="warn">{t.pausedReason}</div>}
+            {s.options?.adopted && s.options.turnId === t.id && (
+              <div className="note">Using {modelLabel(s, s.options.alternatives.find((a) => a.runId === s.options!.adopted)?.modelId)}'s version of this turn (see “This turn” below).</div>
+            )}
             <div className="meta">
               {t.checkOnly ? "no model" : t.model_id} · {s.live?.runId === t.id ? s.live.status : t.status} · ${t.cost_usd.toFixed(4)}
               {t.snapshot ? ` · copied ${t.snapshot.files} files in ${(t.snapshot.ms / 1000).toFixed(1)} s` : ""}
@@ -129,8 +150,11 @@ export function App() {
       </main>
 
       {s.changes && (s.changes.files.length > 0 || s.changes.dropped.length > 0) && <ChangesPanel s={s} />}
+      {s.options?.turnId && <TurnOptionsPanel s={s} />}
       <TestedPanel s={s} />
       {s.lastApply && <ApplyResultPanel s={s} />}
+      <LocksPanel s={s} />
+      {s.chat && s.checkpoints.length > 0 && <TimelinePanel s={s} />}
 
       {s.notice && <div className="note">{s.notice}</div>}
       {s.error && <div className="err">{s.error}</div>}
@@ -143,6 +167,15 @@ export function App() {
             </button>
           ))}
         </div>
+        {!s.chat && s.branch && (
+          <div className="note">
+            New chat from message {s.branch.n} of “{s.branch.fromTitle.split(CONTEXT_MARK)[0].slice(0, 60)}”: it starts with {s.branch.n === 1 ? "no earlier conversation" : `the conversation before message ${s.branch.n} as background`}
+            {s.branch.status === "preparing" ? " (being condensed by that chat's model…)" : s.branch.status === "failed" ? `. It couldn't be prepared: ${s.branch.error ?? "unknown error"}` : ""}. The original chat stays as it is.{" "}
+            <button className="ghost small" onClick={() => send({ type: "cancelBranch" })}>
+              Cancel
+            </button>
+          </div>
+        )}
         <textarea
           value={draft}
           placeholder={s.chat ? "Reply…" : "Ask Runback to do something in this folder…"}
@@ -186,6 +219,17 @@ export function App() {
             <option value="ask">Approve: Ask</option>
             <option value="auto">Approve: Auto</option>
           </select>
+          <select
+            className={s.orchestration === "team" ? "commands auto-on" : "commands"}
+            aria-label="Agent"
+            value={s.orchestration}
+            title={AGENT_HELP[s.orchestration]}
+            onChange={(e) => send({ type: "setAgent", orchestration: e.target.value as AgentChoice })}
+          >
+            <option value="auto">Agent: Auto</option>
+            <option value="direct">Agent: One agent</option>
+            <option value="team">Agent: Team</option>
+          </select>
           {running ? (
             <button onClick={() => send({ type: "stop" })}>Stop</button>
           ) : null}
@@ -210,7 +254,7 @@ function Disconnected({ s }: { s: ViewState }) {
       <h3>Runback</h3>
       <p>{s.connection.message}</p>
       <div className="row">
-        {s.connection.state !== "not_found" && <button className="primary" onClick={() => send({ type: "startEngine" })}>Start Runback</button>}
+        {s.connection.state !== "not_found" && s.connection.state !== "starting" && <button className="primary" onClick={() => send({ type: "startEngine" })}>Start Runback</button>}
         <button onClick={() => send({ type: "locateEngine" })}>Where is Runback?</button>
         <button className="ghost" onClick={() => send({ type: "refresh" })}>Try again</button>
       </div>
@@ -235,6 +279,11 @@ function Live({ s, now }: { s: ViewState; now: number }) {
       {live.waiting && (
         <div className="line wait">
           Waiting for {live.waiting.modelId}… {seconds(live.waiting.since, now)}
+        </div>
+      )}
+      {live.text && (
+        <div className="live-text" title="What the model is writing right now">
+          {live.text}
         </div>
       )}
       {live.approvals.map((a) => (
@@ -308,6 +357,7 @@ function ChangesPanel({ s }: { s: ViewState }) {
           <span className="tag">{f.change}</span>
           {f.binary && <span className="tag">binary</span>}
           {f.carried && <span className="tag">from an earlier turn</span>}
+          {f.locked && <span className="tag locked" title="Locked for the agent: unlock it to apply this change">🔒 locked</span>}
           <span className={`state ${f.state}`} title={f.reason ?? ""}>
             {STATE_LABEL[f.state]}
           </span>
@@ -327,6 +377,11 @@ function ChangesPanel({ s }: { s: ViewState }) {
               Apply
             </button>
           )}
+          {f.state === "ready" && f.change === "modified" && !f.binary && (
+            <button className="ghost small" disabled={!c.applyAllowed} title="Choose which of this file's changes to apply" onClick={() => send({ type: "applyPart", path: f.path })}>
+              Apply part…
+            </button>
+          )}
           {f.state === "not_applicable" && f.agentPath && (
             <button className="ghost small" onClick={() => send({ type: "openAgentCopy", path: f.path })}>
               Show agent's copy
@@ -343,6 +398,248 @@ function ChangesPanel({ s }: { s: ViewState }) {
       {c.dropped.map((d) => (
         <div key={d.path} className="muted small">
           Not continued from the earlier turn: {d.path} ({d.reason})
+        </div>
+      ))}
+    </section>
+  );
+}
+
+// ---- Milestone 20: locks you can see, the checkpoint timeline ----
+
+function LocksPanel({ s }: { s: ViewState }) {
+  const locks = s.locks.list;
+  const rules = s.chat?.rules ?? [];
+  return (
+    <section className="panel locks">
+      <div className="panel-head">
+        <strong>Locks</strong>
+        <span className="muted small">the agent can't change these</span>
+        <span className="spacer" />
+        <button className="ghost small" onClick={() => send({ type: "lockPick" })}>
+          Lock a file or folder…
+        </button>
+      </div>
+      {!locks.length && !rules.length && <div className="muted small">Nothing is locked. Lock files here, or right-click them in the Explorer.</div>}
+      {locks.map((l) => (
+        <div key={l.path} className="lock-row">
+          <span>🔒 {l.path}</span>
+          <span className="muted small">every chat in this folder</span>
+          <span className="spacer" />
+          <button className="ghost small" onClick={() => send({ type: "unlock", path: l.path })}>
+            Unlock
+          </button>
+        </div>
+      ))}
+      {s.locks.note && <div className="muted small">{s.locks.note}</div>}
+      {rules.map((r) => (
+        <div key={r.id} className="lock-row" title={r.notes.join(" ")}>
+          {r.kind === "no_write" ? <span>🔒 {r.paths.join(", ")}</span> : <span>“{r.text}”</span>}
+          <span className="muted small">{r.kind === "no_write" ? `this chat's rule ${r.id}: “${r.text}”` : "this chat's rule: shown to the model, not enforced"}</span>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function TimelinePanel({ s }: { s: ViewState }) {
+  const list = s.checkpoints;
+  const r = s.lastRewind;
+  return (
+    <details className="panel timeline" open>
+      <summary>
+        <strong>Timeline</strong>{" "}
+        <span className="muted small">
+          {list.length} checkpoint{list.length === 1 ? "" : "s"}: your saved files when each message started
+        </span>
+      </summary>
+      {list.map((c) => (
+        <div key={c.runId} className="version">
+          <div className="row tight">
+            <strong>{c.checkOnly ? `Before re-check (#${c.n})` : `Before message ${c.n}`}</strong>
+            <span className="muted small">{c.at ? new Date(c.at).toLocaleString() : ""}</span>
+          </div>
+          <div className="muted small">
+            {c.checkOnly ? "Re-run checks on my saved files" : `“${c.message.split(CONTEXT_MARK)[0].slice(0, 120)}”`} · {c.checkOnly ? "no model" : modelLabel(s, c.modelId)} · {c.status} · {usd(c.costUsd)}
+            {c.tries ? ` · ${c.tries} other model${c.tries === 1 ? "" : "s"} tried it` : ""}
+          </div>
+          {c.available ? (
+            <div className="row tight">
+              <button className="ghost small" title="The files that differ between this checkpoint and your folder now" onClick={() => send({ type: "compareCheckpoint", runId: c.runId })}>
+                Compare with now
+              </button>
+              <button className="ghost small" title="Put files back as they were here (you choose which; one Ctrl+Z undoes the text changes)" onClick={() => send({ type: "rewind", runId: c.runId })}>
+                Rewind files…
+              </button>
+              {!c.checkOnly && (
+                <button className="ghost small" title="A new chat that starts with the conversation before this message" onClick={() => send({ type: "branch", runId: c.runId })}>
+                  Branch from here
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="muted small">{c.reason}</div>
+          )}
+        </div>
+      ))}
+      {r && (r.restored.length > 0 || r.deleted.length > 0 || r.recreated.length > 0 || r.skipped.length > 0) && (
+        <div className="note">
+          {r.n ? `Rewound to before message ${r.n}: ` : "Rewound: "}
+          {[r.restored.length && `put back ${r.restored.join(", ")}`, r.deleted.length && `deleted ${r.deleted.join(", ")}`, r.recreated.length && `recreated ${r.recreated.join(", ")}`].filter(Boolean).join("; ") || "nothing changed"}.
+          {r.skipped.map((k) => (
+            <div key={k.path}>
+              Skipped {k.path}: {k.reason}
+            </div>
+          ))}
+        </div>
+      )}
+    </details>
+  );
+}
+
+// ---- Milestone 19: other models' tries of the turn, retry on a stronger model, second opinion ----
+
+function modelLabel(s: ViewState, id: string | null | undefined): string {
+  if (!id) return "another model";
+  return s.models.find((m) => m.id === id)?.label ?? id;
+}
+
+const usd = (n: number | undefined) => (n === undefined ? "?" : n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`);
+const VERDICT: Record<string, string> = { verified: "checks passed", checks_failed: "checks failed" };
+const verdictLabel = (v: string | null) => (v === null ? "not tested" : (VERDICT[v] ?? "checks incomplete"));
+
+function TurnOptionsPanel({ s }: { s: ViewState }) {
+  const o = s.options!;
+  const usable = s.models.filter((m) => m.available);
+  const [tryWith, setTryWith] = useState("");
+  const [reviewer, setReviewer] = useState("");
+  // Defaults: a connected model other than the turn's own.
+  const other = usable.find((m) => m.id !== o.turn?.modelId)?.id ?? usable[0]?.id ?? "";
+  const tryModel = usable.some((m) => m.id === tryWith) ? tryWith : other;
+  const reviewModel = usable.some((m) => m.id === reviewer) ? reviewer : other;
+  const versions = o.turn ? [{ ...o.turn, own: true }, ...o.alternatives.map((a) => ({ ...a, own: false }))] : [];
+  const inUse = o.adopted ?? o.turnId;
+  const failed = Boolean(o.turn && ["failed", "checks_failed"].includes(o.turn.status) && o.latestId === o.turnId);
+  const opinions = o.reviews.filter((r) => r.reviewer);
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <strong>This turn</strong>
+        <span className="muted small">other models, a stronger retry, a second opinion</span>
+      </div>
+
+      {versions.length > 1 && (
+        <div className="versions">
+          {versions.map((v) => {
+            const done = ENDED.includes(v.status);
+            return (
+              <div key={v.runId} className={`version ${v.runId === inUse ? "in-use" : ""}`}>
+                <div className="row tight">
+                  <strong>{modelLabel(s, v.modelId)}</strong>
+                  {v.own && <span className="tag">the turn</span>}
+                  {v.runId === inUse && <span className="tag">in use</span>}
+                  <span className="muted small">
+                    {v.status} · {verdictLabel(v.verdict)} · {v.files === null ? "?" : v.files} file{v.files === 1 ? "" : "s"} · {usd(v.costUsd)}
+                  </span>
+                  <span className="spacer" />
+                  {!v.own && done && (v.files ?? 0) > 0 && (
+                    <button className="ghost small" onClick={() => send({ type: "showAltChanges", runId: v.runId })}>
+                      Show changes
+                    </button>
+                  )}
+                  {done && v.runId !== inUse && v.status !== "cancelled" && (
+                    <button className="small" disabled={!o.idle || Boolean(s.busy)} onClick={() => send({ type: "adopt", runId: v.own ? null : v.runId })}>
+                      {v.own ? "Switch back" : "Use this version"}
+                    </button>
+                  )}
+                  {!v.own && !done && (
+                    <button className="ghost small" title="Stop this try (the turn itself isn't affected)" onClick={() => send({ type: "stopTry", runId: v.runId })}>
+                      Stop
+                    </button>
+                  )}
+                </div>
+                {!v.own && v.reply && <div className="muted small reply">{v.reply.slice(0, 300)}</div>}
+                {v.error && <div className="err small">{v.error}</div>}
+                {v.pausedReason && <div className="warn small">{v.pausedReason}</div>}
+                {!v.own &&
+                  v.approvals.map((a) => (
+                    <div key={a.id} className="approval">
+                      <div>
+                        <strong>{a.tool === "run_command" ? "Run this command?" : "Allow this?"}</strong> <span className="muted small">({modelLabel(s, v.modelId)}'s try)</span>
+                      </div>
+                      <code className="cmd">{a.tool === "run_command" ? String(a.args.command ?? "") : `${a.tool} ${JSON.stringify(a.args).slice(0, 200)}`}</code>
+                      {a.reason && <div className="muted small">{a.reason}</div>}
+                      <div className="row">
+                        <button className="primary" onClick={() => send({ type: "approval", id: a.id, decision: "approved", runId: v.runId })}>
+                          Approve
+                        </button>
+                        <button onClick={() => send({ type: "approval", id: a.id, decision: "denied", runId: v.runId })}>Deny</button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="row">
+        <select value={tryModel} disabled={usable.length === 0} onChange={(e) => setTryWith(e.target.value)} title="Run the same message on this model, from the files the turn started with">
+          {usable.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+        </select>
+        <button disabled={Boolean(o.tryBlocked) || !tryModel || Boolean(s.busy)} title="Runs the same message from the turn's starting files. Your chat changes only if you choose “Use this version”." onClick={() => send({ type: "tryModel", modelId: tryModel })}>
+          Try with this model
+        </button>
+      </div>
+      {o.tryBlocked && <div className="muted small">{o.tryBlocked}</div>}
+
+      {o.escalation.available ? (
+        <div className="warn">
+          {o.escalation.reason} Retry on {modelLabel(s, o.escalation.to)} ({o.escalation.toTier}): typically {usd(o.escalation.typicalCallUsd)} a call, the first call at most {usd(o.escalation.maxFirstCallUsd)}.
+          <div className="row">
+            <button className="primary" disabled={!(o.idle || o.escalation.trigger === "refused") || Boolean(s.busy)} onClick={() => send({ type: "escalate" })}>
+              Retry on {modelLabel(s, o.escalation.to)}
+            </button>
+          </div>
+        </div>
+      ) : (
+        failed && <div className="muted small">No stronger retry: {o.escalation.reason}</div>
+      )}
+
+      <div className="row">
+        <select value={reviewModel} disabled={usable.length === 0} onChange={(e) => setReviewer(e.target.value)} title="Only this model's provider receives the changes, for this one review">
+          {usable.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+        </select>
+        <button disabled={!o.idle || !o.reviewedRunId || !reviewModel || Boolean(s.busy)} title="Read-only: the model reviews the changes in use; nothing is changed" onClick={() => send({ type: "secondOpinion", reviewer: reviewModel })}>
+          Second opinion
+        </button>
+      </div>
+      {opinions.map((r) => (
+        <div key={r.id} className="review">
+          <strong>{modelLabel(s, r.reviewer)}</strong>:{" "}
+          {r.status === "queued" || r.status === "running" ? (
+            <span className="muted">reviewing…</span>
+          ) : r.status === "failed" ? (
+            <span className="err small">{r.error}</span>
+          ) : (
+            <>
+              <span className={`verdict ${r.effective ?? r.verdict}`}>{(r.effective ?? r.verdict ?? "").toUpperCase()}</span>
+              <span className="muted small"> · {usd(r.costUsd)}</span>
+              {r.explanation && <div className="small">{r.explanation}</div>}
+              {r.notes.map((n, i) => (
+                <div key={i} className="muted small">
+                  {n}
+                </div>
+              ))}
+            </>
+          )}
         </div>
       ))}
     </section>

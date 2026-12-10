@@ -117,6 +117,17 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
     }
   };
 
+  // Milestone 18: "did it fail on the original code too?" runs on a scratch copy of the baseline,
+  // never on the baseline itself (baselines are frozen and may share files with other turns).
+  let originalDir: string | null = null;
+  const original = (): string => {
+    if (originalDir) return originalDir;
+    const dir = path.join(input.scratchDir, "original");
+    fs.rmSync(dir, { recursive: true, force: true });
+    copyTree(input.baseline, dir);
+    return (originalDir = dir);
+  };
+
   // 1. Existing tests (the project's own, written before this run).
   if (before.testFiles.length && before.runner) {
     const argv = before.runner === "node-test" ? ["node", "--test", ...before.testFiles] : ["npm", "test"];
@@ -127,7 +138,7 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
     if ("unavailable" in r) [status, detail] = ["not_run", r.unavailable];
     else if (r.ok) [status, detail] = ["passed", combined ? "Passed (this runner can't separate them, so agent-written tests ran too)." : `All ${before.testFiles.length} pre-existing test file(s) pass.`];
     else {
-      const base = await run(argv, input.baseline);
+      const base = await run(argv, original());
       const preexisting = !("unavailable" in base) && !base.ok;
       [status, detail] = preexisting
         ? ["preexisting_failure", "Fails now AND failed on the original code, so this is not a regression introduced by the run."]
@@ -200,7 +211,7 @@ export async function runVerification(input: VerifyInput): Promise<CheckResult[]
     let status: CheckStatus = "unavailable" in r ? "not_run" : r.ok ? "passed" : "failed";
     let detail = "unavailable" in r ? r.unavailable : r.ok ? "Passed." : `Failed (exit ${r.exitCode}).`;
     if (status === "failed") {
-      const base = await run(argv, input.baseline);
+      const base = await run(argv, original());
       if (!("unavailable" in base) && !base.ok) [status, detail] = ["preexisting_failure", "Also fails on the original code."];
     }
     checks.push({ id: `script_${script}`, kind: "independent", label: `Project script "${script}" succeeds`, command: argv.join(" "), expected: "pass", status, detail, output: "output" in r ? r.output : undefined });

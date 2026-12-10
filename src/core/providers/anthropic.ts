@@ -94,7 +94,15 @@ export class AnthropicProvider implements ModelProvider {
     if (!this.opts.apiKey && !this.opts.authToken) throw new ProviderError("ANTHROPIC_API_KEY is not set on the backend.", "unavailable");
     let response: Anthropic.Message;
     try {
-      response = await this.client.messages.create(this.buildParams(request), { signal: options?.signal });
+      const onText = options?.onText;
+      if (onText) {
+        // Milestone 18: the same request, streamed, so the reply can be shown while it's written.
+        const stream = this.client.messages.stream(this.buildParams(request), { signal: options?.signal });
+        stream.on("text", (delta) => onText(delta));
+        response = await stream.finalMessage();
+      } else {
+        response = await this.client.messages.create(this.buildParams(request), { signal: options?.signal });
+      }
     } catch (err) {
       throw mapAnthropicError(err);
     }

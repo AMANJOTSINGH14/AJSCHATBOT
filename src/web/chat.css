@@ -228,3 +228,96 @@ button.secondary { color: var(--text); border-color: var(--border); }
 .composer-tools .review-toggle { margin: 0; padding: 5px 10px; }
 .memory-history { margin-top: 14px; }
 .memory-history summary { cursor: pointer; color: var(--muted); }
+
+/* Milestone 22: Chat | Code, the connection signs, VS Code chats on the web, the Agent picker. */
+.brand > .icon-button { margin-left: 0; }
+.space-switch { margin-left: auto; display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.brand .space-switch .icon-button { margin-left: 0; padding: 5px 7px; }
+.space-switch .icon-button[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+.code-groups { overflow-y: auto; scrollbar-width: thin; min-height: 0; }
+.code-groups .history-items { overflow: visible; }
+.code-group { margin-bottom: 10px; }
+.code-group h3 { display: flex; align-items: center; gap: 6px; margin: 6px 12px 4px; font-size: 12px; font-weight: 600; color: var(--muted); min-width: 0; }
+.code-group h3 .vscode-sign { margin-left: auto; }
+.code-sign { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin: 0 12px 10px !important; }
+.vscode-sign { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+.vscode-panel { border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px; background: var(--card); padding: 10px 14px; margin: 12px 0; font-size: 13px; }
+.vscode-panel header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.vscode-panel header b { display: inline-flex; align-items: center; gap: 6px; }
+.vscode-panel header small { flex-basis: 100%; overflow-wrap: anywhere; }
+.vscode-panel p { margin: 6px 0; }
+.vscode-changes > summary, .vscode-file > summary { cursor: pointer; padding: 3px 0; }
+.vscode-file { margin-left: 12px; }
+.vscode-file > summary code { overflow-wrap: anywhere; }
+.tag { display: inline-block; font-size: 11px; border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; margin-left: 4px; color: var(--muted); }
+.tag.added { color: var(--ok); border-color: var(--ok); }
+.tag.deleted { color: var(--bad); border-color: var(--bad); }
+.tag.modified { color: var(--warn); border-color: var(--warn); }
+.tag.locked { color: var(--text); }
+.agent-help { font-size: 12.5px; margin: 8px 4px 0; }
+.notice { border: 1px solid var(--warn); color: var(--text); background: var(--card); border-radius: 10px; padding: 8px 12px; font-size: 13px; margin: 0 0 10px; }
+
+/* Milestone 23: your linked computers, the Link dialog, a linked computer's chat. */
+.your-computers { margin-top: 14px; }
+.computers-head { display: flex; align-items: center; justify-content: space-between; margin: 6px 12px 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.computers-head .link { font-size: 12px; padding: 0; }
+.computer-folder { margin: 2px 0 6px; }
+.folder-name { display: flex; align-items: center; justify-content: space-between; margin: 0 6px 0 22px; font-size: 12px; color: var(--muted); min-width: 0; }
+.folder-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-name .icon-button { padding: 3px; }
+.computer .unlink { font-size: 11.5px; margin: 0 0 4px 22px; color: var(--muted); }
+.link-dialog ol { padding-left: 20px; margin: 4px 0 12px; }
+.link-dialog ol li { margin: 4px 0; }
+.link-code-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.link-code { font-size: 22px; letter-spacing: .12em; padding: 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.link-address { overflow-wrap: anywhere; }
+.dialog-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.linked-progress { white-space: pre-wrap; font-size: 12px; max-height: 260px; overflow: auto; margin: 6px 0; }
+.approval-card { margin: 10px 0; }
+.approval-card .dialog-actions { justify-content: flex-start; }
+.linked-new { max-width: 760px; margin: 0 auto; }
+
+/* Milestone 24: the setup steps when no computer is linked. */
+.code-setup { text-align: left; max-width: 640px; margin: 0 auto; padding: 16px 18px; border: 1px solid var(--border); border-radius: 14px; background: var(--card, var(--bg)); }
+.code-setup h2 { font-size: 17px; margin: 0 0 6px; }
+.code-setup ol { padding-left: 20px; margin: 8px 0; }
+.code-setup li { margin: 6px 0; }
+.code-setup .link { padding: 0; font: inherit; }
+
+/* Milestone 26: the Code start screen. "Runs on" and "Folder" are in the message box. */
+.code-start { text-align: left; }
+.composer-tools .device-chip, .composer-tools .folder-chip { gap: 5px; border: 1px solid var(--border); background: var(--bg); }
+.composer-tools .device-chip .icon, .composer-tools .folder-chip .icon { flex-shrink: 0; }
+.code-name { display: flex; flex-direction: column; gap: 4px; margin: 10px 2px 0; font-size: 13px; color: var(--muted); }
+.code-name input { font: inherit; font-size: 15px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--card, var(--bg)); color: var(--text); width: 100%; box-sizing: border-box; }
+.upload-panel { margin: 10px 2px 0; font-size: 13px; }
+.upload-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.upload-buttons button { display: inline-flex; align-items: center; gap: 6px; }
+.upload-buttons .icon { width: 15px; height: 15px; }
+.upload-panel p { margin: 8px 0 0; font-size: 12.5px; overflow-wrap: anywhere; }
+.code-dest { font-size: 12.5px; color: var(--muted); margin: 8px 2px 0; overflow-wrap: anywhere; }
+.code-dest code { font-size: 12px; }
+.code-start .notice, .code-start .hint, .code-start .error, .code-start [role="status"] { margin: 8px 2px 0; }
+.code-start .suggestions { margin-top: 14px; }
+
+/* Milestone 26: the message box's controls wrap onto another line instead of overlapping; Send stays last. */
+.composer-tools { flex-wrap: wrap; row-gap: 6px; }
+.composer-tools > * { flex-shrink: 1; min-width: 0; max-width: 100%; }
+.composer-tools > .send, .composer-tools > .stop { flex-shrink: 0; }
+.composer-tools > .tool-chip:first-child { max-width: 100%; }
+.composer-tools .model-chip select { max-width: min(14rem, 100%); }
+
+/* Milestone 26: a chat's top bar stays on one line. The title is shortened; button labels hide when space is short. */
+.topbar { flex-wrap: nowrap; min-width: 0; }
+.topbar > * { flex-shrink: 0; }
+.topbar .page-title { flex: 1 1 auto; min-width: 0; max-width: none; }
+.topbar .context-actions { flex-wrap: nowrap; margin-left: 0; }
+.topbar .topbar-delete { margin-left: 0; }
+.topbar .device-state { flex-shrink: 1; min-width: 0; max-width: 20rem; margin-left: 0; }
+.device-state span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1180px) { .topbar .context-actions span { display: none; } .topbar .context-actions button { padding: 4px 7px; } }
+@media (max-width: 760px) { .topbar .crumb, .topbar .slash { display: none; } .topbar .device-state { max-width: 45vw; font-size: 11px; } }
+@media (max-width: 640px) {
+  .code-setup { padding: 12px; }
+  .composer-tools select { font-size: 14px; }
+}

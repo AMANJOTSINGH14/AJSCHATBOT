@@ -75,6 +75,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Called synchronously for every event; the caller persists it (SQLite). */
   onEvent?: (event: RunEvent) => void;
+  /** Milestone 18: pieces of a reply's text while the model writes it (streaming adapters only). Never stored as events. */
+  onTextDelta?: (requestId: string, delta: string) => void;
   /** Injectable for tests; defaults to the real executor. */
   executor?: ToolExecutor;
   preToolHooks?: PreToolHook[];
@@ -473,7 +475,7 @@ export async function runAgent(opts: RunOptions): Promise<RunOutcome> {
       let requestId: string;
       let attempt: number;
       try {
-        ({ response, requestId, attempt } = await callModelWithRetry(provider, s, settings, tools, emit, signal, opts.retryBackoffMs ?? 250, budget, opts.attachment?.data));
+        ({ response, requestId, attempt } = await callModelWithRetry(provider, s, settings, tools, emit, signal, opts.retryBackoffMs ?? 250, budget, opts.attachment?.data, opts.onTextDelta));
       } catch (err) {
         // Bounded, deterministic fallback for a request the provider rejected as too long.
         if (err instanceof ProviderError && err.kind === "context_overflow" && overflowRecoveries < 2) {
@@ -562,6 +564,7 @@ async function callModelWithRetry(
   backoffMs: number,
   budget: ContextBudget,
   attachmentData?: string,
+  onTextDelta?: (requestId: string, delta: string) => void,
 ): Promise<{ response: ModelResponse; requestId: string; attempt: number }> {
   // Local estimate of THIS request, after any compaction. The provider's own count arrives with the response.
   const estimatedTokens = estimateRequestTokens(s.messages, tools);
@@ -585,7 +588,9 @@ async function callModelWithRetry(
     });
     s.modelCalls++;
     try {
-      return { response: await provider.complete({ messages: structuredClone(s.messages), tools, ...(attachmentData ? { attachmentData } : {}) }, { signal }), requestId, attempt: attempt + 1 };
+      // A listener's failure never fails the model call.
+      const onText = onTextDelta ? (delta: string) => { try { onTextDelta(requestId, delta); } catch { /* display only */ } } : undefined;
+      return { response: await provider.complete({ messages: structuredClone(s.messages), tools, ...(attachmentData ? { attachmentData } : {}) }, { signal, ...(onText ? { onText } : {}) }), requestId, attempt: attempt + 1 };
     } catch (err) {
       if (signal?.aborted) throw new Cancelled();
       const retryable = err instanceof ProviderError && err.retryable;

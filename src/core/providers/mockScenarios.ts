@@ -403,7 +403,14 @@ export function docsScenario(ctx: MockContext): MockStep {
  * `npm test` when it says "test". Deterministic, so the extension's Apply rules can be tested.
  * The slow variant waits between steps so a test (or you) can edit the same file meanwhile.
  */
-export function editorScenario(ctx: MockContext): MockStep {
+export const editorScenario = editorScenarioFor("mock-editor-v1");
+
+/** Milestone 19: the same scenario, marking its edits with another name (a second model for “Try with…”). */
+export function editorScenarioFor(name: string) {
+  return (ctx: MockContext): MockStep => editorStep(ctx, name);
+}
+
+function editorStep(ctx: MockContext, name: string): MockStep {
   if (!ctx.toolCalls.length) return { text: "Listing the project files.", toolCalls: [{ name: "list_files", args: { path: "." } }] };
   const message = ctx.task.includes("Current user message:\n") ? ctx.task.slice(ctx.task.lastIndexOf("Current user message:\n") + 22) : ctx.task;
   const files = lines(ctx.toolResults.find((r) => r.name === "list_files")?.output).filter((f) => !f.endsWith("(symlink)") && f !== "(empty directory)");
@@ -417,7 +424,7 @@ export function editorScenario(ctx: MockContext): MockStep {
     plan.push({ text: `Reading ${f}.`, call: { name: "read_file", args: { path: f } } });
     plan.push({ text: `Editing ${f}.`, call: { name: "edit_file", args: { path: f, old_text: "", new_text: "" } } });
   }
-  for (const f of creates) plan.push({ text: `Creating ${f}.`, call: { name: "write_file", args: { path: f, content: `created by mock-editor-v1 for: ${message.trim().slice(0, 80)}\n` } } });
+  for (const f of creates) plan.push({ text: `Creating ${f}.`, call: { name: "write_file", args: { path: f, content: `created by ${name} for: ${message.trim().slice(0, 80)}\n` } } });
   if (/\bbinary\b/i.test(message)) plan.push({ text: "Creating a binary file.", call: { name: "write_file", args: { path: "data.bin", content: "BIN\u0000\u0001\u0002" } } });
   if (/\btests?\b/i.test(message) && files.includes("package.json")) plan.push({ text: "Running the tests.", call: { name: "run_command", args: { command: "npm test" } } });
   // "run app.js" → `node app.js`: not on the safe list, so it waits for your approval.
@@ -428,7 +435,8 @@ export function editorScenario(ctx: MockContext): MockStep {
     // Report only what really changed (a write the harness refused is not a change).
     const changed = ctx.toolCalls.filter((c) => ["write_file", "edit_file"].includes(c.name) && ctx.toolResults.find((r) => r.callId === c.id)?.ok).map((c) => String(c.args.path));
     const failed = ctx.toolCalls.filter((c) => ["write_file", "edit_file"].includes(c.name) && !ctx.toolResults.find((r) => r.callId === c.id)?.ok).map((c) => String(c.args.path));
-    return { text: (changed.length ? `Done: changed ${changed.join(", ")}.` : "I changed nothing (no file from your message exists in the project).") + (failed.length ? ` Could not change: ${failed.join(", ")}.` : "") };
+    const who = name === "mock-editor-v1" ? "" : ` (as ${name})`;
+    return { text: (changed.length ? `Done: changed ${changed.join(", ")}.` : "I changed nothing (no file from your message exists in the project).") + (failed.length ? ` Could not change: ${failed.join(", ")}.` : "") + who };
   }
   if (next.call.name === "edit_file" && next.call.args.old_text === "") {
     // The edit: the file as read, plus one marker line (keeps the file's own line endings).
@@ -437,7 +445,7 @@ export function editorScenario(ctx: MockContext): MockStep {
     const eol = original.includes("\r\n") ? "\r\n" : "\n";
     const body = original.length && !original.endsWith("\n") ? original + eol : original;
     if (!original) return { text: `${next.call.args.path} is empty; skipping it.`, toolCalls: [{ name: "list_files", args: { path: "." } }] };
-    return { text: next.text, toolCalls: [{ name: "edit_file", args: { path: next.call.args.path, old_text: original, new_text: `${body}// edited by mock-editor-v1${eol}` } }] };
+    return { text: next.text, toolCalls: [{ name: "edit_file", args: { path: next.call.args.path, old_text: original, new_text: `${body}// edited by ${name}${eol}` } }] };
   }
   return { text: next.text, toolCalls: [next.call] };
 }

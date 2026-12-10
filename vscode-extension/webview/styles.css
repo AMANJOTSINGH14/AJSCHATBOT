@@ -55,3 +55,22 @@ button.small, .small { font-size: 0.9em; }
 
 /* Approve: Auto is on: make it obvious. */
 .row select.commands.auto-on { border-color: var(--vscode-editorWarning-foreground); color: var(--vscode-editorWarning-foreground); }
+
+/* Milestone 18: the reply while the model writes it. */
+.live-text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; padding: 4px 6px; border-left: 2px solid var(--vscode-textLink-foreground); max-height: 14em; overflow-y: auto; }
+
+/* Milestone 19: the turn's other versions, the stronger retry and second opinions. */
+.versions { margin: 2px 0 4px; }
+.version { padding: 4px 6px; border-left: 3px solid transparent; border-top: 1px solid var(--vscode-panel-border); }
+.version.in-use { border-left-color: var(--vscode-textLink-foreground); }
+.row.tight { margin-top: 0; }
+.version .reply { white-space: pre-wrap; word-break: break-word; margin-top: 2px; max-height: 5em; overflow: hidden; }
+.review { margin: 4px 0; padding: 4px 6px; border-top: 1px solid var(--vscode-panel-border); }
+.verdict { font-weight: 600; }
+.verdict.pass { color: var(--vscode-testing-iconPassed, #3c3); }
+.verdict.fail { color: var(--vscode-errorForeground); }
+.verdict.uncertain { color: var(--vscode-editorWarning-foreground); }
+/* Milestone 20: locks and the checkpoint timeline */
+.lock-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; flex-wrap: wrap; }
+.tag.locked { background: var(--vscode-inputValidation-warningBackground, var(--vscode-badge-background)); }
+details.timeline > summary { cursor: pointer; margin-bottom: 4px; }

@@ -4,7 +4,7 @@ import { AnthropicProvider } from "../src/core/providers/anthropic";
 import { OpenAIProvider } from "../src/core/providers/openai";
 import { TOOL_SPECS } from "../src/core/tools";
 import { ProviderError, type Message } from "../src/core/types";
-import { anthropicError, anthropicMessage, FakeHttp, oaiFunctionCall, oaiMessage, oaiReasoning, openaiError, openaiResponse } from "./fakeProviders";
+import { anthropicError, anthropicMessage, anthropicStream, FakeHttp, oaiFunctionCall, oaiMessage, oaiReasoning, openaiError, openaiResponse, openaiStream } from "./fakeProviders";
 
 // CONTRACT tests: the real SDKs talk to fake HTTP endpoints that speak the
 // providers' wire formats. They verify translation and error handling, not
@@ -260,5 +260,43 @@ describe("disclosure gate", () => {
     expect(http.requests).toHaveLength(0); // nothing left the process
     expect(sent).toEqual([]);
     expect(blocked).toHaveLength(2);
+  });
+});
+
+describe("Milestone 18: replies streamed while they're written (fake HTTP streams)", () => {
+  it("Anthropic: text pieces arrive through onText; the final reply (text + tool call + usage) is unchanged", async () => {
+    const http = new FakeHttp().reply(anthropicStream([{ text: ["Look", "ing at ", "a.js."] }, { tool: { id: "toolu_1", name: "read_file", input: { path: "a.js" } } }], { input: 1200, output: 40 }));
+    const pieces: string[] = [];
+    const res = await anthropic(http).complete({ messages: conversation, tools: TOOL_SPECS }, { onText: (d) => pieces.push(d) });
+    expect(pieces).toEqual(["Look", "ing at ", "a.js."]);
+    expect(res.text).toBe("Looking at a.js.");
+    expect(res.toolCalls).toEqual([{ id: "toolu_1", name: "read_file", args: { path: "a.js" } }]);
+    expect(res.usage).toMatchObject({ inputTokens: 1200, outputTokens: 40 });
+    expect(http.requests[0].body.stream).toBe(true);
+  });
+
+  it("Anthropic: without a listener the request is not streamed (same as before)", async () => {
+    const http = new FakeHttp().reply(anthropicMessage([{ type: "text", text: "done" }]));
+    await anthropic(http).complete({ messages: conversation, tools: TOOL_SPECS });
+    expect(http.requests[0].body.stream).toBeUndefined();
+  });
+
+  it("OpenAI (API key): output_text deltas arrive through onText; the final reply comes from response.completed", async () => {
+    const http = new FakeHttp().reply(openaiStream(["Fix", "ed ", "it."], [oaiFunctionCall("call_9", "read_file", { path: "b.js" })]));
+    const pieces: string[] = [];
+    const res = await openai(http).complete({ messages: conversation, tools: TOOL_SPECS }, { onText: (d) => pieces.push(d) });
+    expect(pieces).toEqual(["Fix", "ed ", "it."]);
+    expect(res.text).toBe("Fixed it.");
+    expect(res.toolCalls.map((c) => [c.id, c.name, c.args])).toEqual([["call_9", "read_file", { path: "b.js" }]]);
+    expect(http.requests[0].body.stream).toBe(true);
+    expect(http.requests[0].body.max_output_tokens).toBe(16000); // API-key requests keep their output limit
+  });
+
+  it("OpenAI: a stream that ends without response.completed is a retryable error, never a partial reply", async () => {
+    const cut = openaiStream(["par", "tial"]).sse.split("event: response.completed")[0];
+    const http = new FakeHttp().reply({ sse: cut });
+    const err = await openai(http).complete({ messages: conversation, tools: TOOL_SPECS }, { onText: () => undefined }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect((err as ProviderError).kind).toBe("retryable");
   });
 });

@@ -6,7 +6,8 @@ import { attachmentTokens, supportsAttachments, type AttachmentInfo } from "../c
 import { validateAttachment, requireAttachmentSupport, saveAttachment } from "../store/attachments";
 import path from "node:path";
 import type { AppPaths } from "../config";
-import { buildLedger, type Constraint } from "../core/constraints";
+import { buildLedger, lockConstraints, type Constraint } from "../core/constraints";
+import { listLocks } from "../store/locks";
 import { currentVersions } from "../eval/tasks";
 import { gatherRepoContext } from "../core/context";
 import { LIVE_PROVIDERS, type DataPolicy } from "../core/disclosure";
@@ -55,6 +56,8 @@ export interface EnqueueInput {
   commands?: "computer" | "docker";
   /** VS Code chats only, like `commands`: approve everything without asking. Never from request settings. */
   autoApprove?: boolean;
+  /** Milestone 24, VS Code chats only, like `commands`: save each finished turn into the folder (a new project from the website). */
+  saveToFolder?: boolean;
   /** Which live providers may receive this run's data. Defaults to config/routing.json. */
   dataPolicy?: Partial<DataPolicy>;
   /** Extra rules, one per line (e.g. "Do not edit legacy/."). Pinned in the constraint ledger with source "rules". */
@@ -69,6 +72,8 @@ export interface EnqueueInput {
   attachment?: unknown;
   /** Milestone 16: a NEW chat that is never remembered, never searched and uses no saved memory. */
   incognito?: boolean;
+  /** Milestone 21: a VS Code quick fix ("Fix with Runback"): routed as light work on Auto. */
+  quickFix?: boolean;
 }
 
 export function sanitizePolicy(input: Partial<DataPolicy> | undefined, config: RoutingConfig): DataPolicy {
@@ -111,7 +116,7 @@ export function planRoute(
   const config = source.kind === "chat" ? { ...baseConfig, scriptedFallbackModel: "mock-chat-v1" } : baseConfig;
   // Editor chats (Milestone 17) count only the files a snapshot would copy (Git's view of the project).
   const sourceInfo = source.editorFolder ? { files: listFolderFiles(source.editorFolder, { exclude: [paths.dataDir] }).files.length } : source.dir ? inspectSource(source.dir) : undefined; // throws if too large
-  const settings: RunSettings = { ...sanitizeSettings(input.settings), ...(input.commands ? { commands: input.commands } : {}), ...(input.commands && input.autoApprove ? { autoApprove: true } : {}) };
+  const settings: RunSettings = { ...sanitizeSettings(input.settings), ...(input.commands ? { commands: input.commands } : {}), ...(input.commands && input.autoApprove ? { autoApprove: true } : {}), ...(input.commands && input.saveToFolder ? { saveToFolder: true } : {}) };
   const policy = sanitizePolicy(input.dataPolicy, config);
   const connections = new ConnectionStore(db, paths.dataDir);
   if (file && input.modelId !== "auto") requireAttachmentSupport(findModelWith(connections, input.modelId)?.provider);
@@ -128,6 +133,8 @@ export function planRoute(
     historyTurns: continuation?.historyTurns ?? 0,
     previousFailed: continuation?.previousFailed ?? false,
     team: settings.orchestration === "team",
+    // Milestone 21: "Fix with Runback" starts a new chat; follow-ups are routed as usual.
+    quickFix: input.quickFix === true && !continuation,
   };
   const decision = routeTask({
     task,
@@ -146,6 +153,8 @@ export function planRoute(
   });
   // Kept with the decision so the worker can re-route after the tie-breaker answers.
   if (decision.mode === "auto") decision.routeInputs = { difficulty, estimatedInputTokens };
+  // Milestone 20: the folder's locks (VS Code) as they are now, added after routing (a lock doesn't make a task harder).
+  if (source.editorFolder) constraints.push(...lockConstraints(listLocks(db, source.editorFolder).map((l) => l.path), constraints.length));
   const model = findModelWith(connections, decision.modelId)!;
   const connection = connectionInfoFor(connections, model, pinFor(model), Boolean(decision.needsConnection));
   return { decision, policy, settings, source, constraints, connection };

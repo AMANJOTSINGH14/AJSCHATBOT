@@ -44,6 +44,8 @@ export interface SnapshotRow {
   cost_usd: number;
   redactions: number;
   refreshed_id: number | null;
+  /** Milestone 20: the export stops at this turn ("Branch from here"); null = the whole chat. */
+  upto_turn_id: string | null;
   error: string | null;
   worker_id: string | null;
   created_at: string;
@@ -100,16 +102,28 @@ export interface ChatState {
   settings: RunSettings;
   budget: number;
   key: string;
+  /** Milestone 20: the state is cut at this (earlier) turn; null = the chat as it is now. */
+  upto: string | null;
 }
 
-export function chatState(db: Db, paths: AppPaths, anyTurnId: string): ChatState {
+export function chatState(db: Db, paths: AppPaths, anyTurnId: string, uptoTurnId?: string | null): ChatState {
   const first = getRun(db, anyTurnId);
   if (!first) throw new NotFound("Chat not found.");
-  const turns = chatHistory(db, anyTurnId);
+  const all = chatHistory(db, anyTurnId);
+  // Milestone 20: "Branch from here" exports the conversation only up to an earlier turn.
+  const cutAt = uptoTurnId ? all.findIndex((t) => t.id === uptoTurnId) : all.length - 1;
+  if (cutAt < 0) throw new NotFound("That turn isn't part of this chat.");
+  const turns = all.slice(0, cutAt + 1);
+  const upto = cutAt < all.length - 1 ? turns[cutAt].id : null;
+  // Milestone 19: a turn whose alternative you use answered with that alternative's reply.
+  const adoptedReply = (id: string) => db.prepare(`SELECT a.final_text FROM runs r JOIN runs a ON a.id = r.adopted_alt WHERE r.id = ?`).get(id) as { final_text: string | null } | undefined;
   const root = turns[0].id;
   const latest = getRun(db, turns[turns.length - 1].id)!;
   const isPending = !TERMINAL_STATUSES.includes(latest.status);
-  const complete = (isPending ? turns.slice(0, -1) : turns).map((t, i) => ({ id: t.id, n: i + 1, message: t.message, reply: t.final_text, status: t.status, model: t.model_id }));
+  const complete = (isPending ? turns.slice(0, -1) : turns).map((t, i) => {
+    const alt = adoptedReply(t.id);
+    return { id: t.id, n: i + 1, message: t.message, reply: alt ? alt.final_text : t.final_text, status: t.status, model: t.model_id };
+  });
   const pending = isPending ? { n: turns.length, message: turns[turns.length - 1].message, runId: latest.id } : null;
   let summary = getChatSummary(db, chatRootOf(db, root));
   if (summary && (summary.coveredTurns > complete.length || complete[summary.coveredTurns - 1]?.id !== summary.coveredTurnId)) summary = null;
@@ -118,8 +132,8 @@ export function chatState(db: Db, paths: AppPaths, anyTurnId: string): ChatState
   const settings: RunSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(latest.settings) };
   const budget = handoffBudget(contextBudget({ contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens }, settings).inputLimit);
   const background = getChatImport(db, root);
-  const key = `${root}|${latest.id}:${isPending ? "pending" : latest.status}|b${budget}|i${background?.updated_at ?? "-"}`;
-  return { root, title: turns[0].message, latest, complete, pending, summary, background, model, settings, budget, key };
+  const key = `${root}|${latest.id}:${isPending ? "pending" : latest.status}|b${budget}|i${background?.updated_at ?? "-"}${upto ? "|upto" : ""}`;
+  return { root, title: turns[0].message, latest, complete, pending, summary, background, model, settings, budget, key, upto };
 }
 
 export class NotFound extends Error {}
@@ -216,8 +230,8 @@ export async function composeSnapshot(db: Db, st: ChatState, secrets: string[], 
  * snapshot of the same state (zero calls); builds one without a model when it fits; otherwise
  * queues it for the worker. A double click or a reload returns the same row.
  */
-export async function requestSnapshot(db: Db, paths: AppPaths, anyTurnId: string): Promise<{ snapshot: SnapshotRow; reused: boolean }> {
-  const st = chatState(db, paths, anyTurnId);
+export async function requestSnapshot(db: Db, paths: AppPaths, anyTurnId: string, uptoTurnId?: string): Promise<{ snapshot: SnapshotRow; reused: boolean }> {
+  const st = chatState(db, paths, anyTurnId, uptoTurnId);
   const existing = db.prepare(`SELECT * FROM context_snapshots WHERE state_key = ? AND status IN ('ready','queued','running') ORDER BY id DESC LIMIT 1`).get(st.key) as SnapshotRow | undefined;
   if (existing && (existing.status !== "ready" || existing.summary_version === (st.summary?.version ?? null))) return { snapshot: existing, reused: existing.status === "ready" };
   const composed = await composeSnapshot(db, st, knownSecrets(db, paths));
@@ -235,8 +249,8 @@ function insertSnapshot(db: Db, st: ChatState, composed: Composed | "needs_model
   const ready = composed !== "needs_model";
   const info = db
     .prepare(
-      `INSERT INTO context_snapshots (root_id, state_key, status, through_turn, through_turn_id, pending_run_id, pending_turn, summary_version, budget_tokens, markdown, tokens, title, model_id, redactions, created_at, finished_at)
-       VALUES (@root, @key, @status, @through, @throughId, @pendingRun, @pendingTurn, @version, @budget, @markdown, @tokens, @title, @model, @redactions, @now, @finished)`,
+      `INSERT INTO context_snapshots (root_id, state_key, status, through_turn, through_turn_id, pending_run_id, pending_turn, summary_version, budget_tokens, markdown, tokens, title, model_id, redactions, created_at, finished_at, upto_turn_id)
+       VALUES (@root, @key, @status, @through, @throughId, @pendingRun, @pendingTurn, @version, @budget, @markdown, @tokens, @title, @model, @redactions, @now, @finished, @upto)`,
     )
     .run({
       root: st.root,
@@ -255,6 +269,7 @@ function insertSnapshot(db: Db, st: ChatState, composed: Composed | "needs_model
       redactions: ready ? composed.redactions : 0,
       now,
       finished: ready ? now : null,
+      upto: st.upto,
     });
   return Number(info.lastInsertRowid);
 }
@@ -272,7 +287,7 @@ export function claimQueuedSnapshot(db: Db, workerId: string): SnapshotRow | und
 /** Worker: build a queued snapshot with the compactor and store it (or the reason it failed). */
 export async function buildQueuedSnapshot(db: Db, paths: AppPaths, row: SnapshotRow, compactor: CompactorDeps): Promise<SnapshotRow> {
   try {
-    const st = chatState(db, paths, row.root_id);
+    const st = chatState(db, paths, row.root_id, row.upto_turn_id);
     const composed = (await composeSnapshot(db, st, knownSecrets(db, paths), compactor)) as Composed;
     db.prepare(
       `UPDATE context_snapshots SET status='ready', state_key=?, through_turn=?, through_turn_id=?, pending_run_id=?, pending_turn=?, summary_version=?, budget_tokens=?, markdown=?, tokens=?, redactions=?,

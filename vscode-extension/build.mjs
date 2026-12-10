@@ -32,6 +32,19 @@ await esbuild({
   logLevel: "info",
 });
 
+// Milestone 21: the smoke test that runs inside a VS Code with the installed .vsix (test/runPackaged.ts).
+await esbuild({
+  entryPoints: [path.join(here, "test/smoke/index.ts")],
+  outfile: path.join(here, "dist/test/smoke.cjs"),
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node18",
+  external: ["vscode"],
+  sourcemap: true,
+  logLevel: "info",
+});
+
 await vite({
   configFile: false,
   root: path.join(here, "webview"),

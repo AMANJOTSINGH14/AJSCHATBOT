@@ -27,6 +27,8 @@ export interface DifficultyInput {
   previousFailed?: boolean;
   /** The user asked for Team mode. */
   team?: boolean;
+  /** Milestone 21: "Fix with Runback" on one reported problem in VS Code: light work unless the message asks for depth. */
+  quickFix?: boolean;
 }
 
 export interface DifficultyConfig {
@@ -187,9 +189,10 @@ export function scoreDifficulty(input: DifficultyInput, config: DifficultyConfig
 
   const heavyIntent = matches(text, config.heavyIntent);
   const lightIntent = matches(text, config.lightIntent);
-  const intent: DifficultyResult["intent"] = heavyIntent.length ? "heavy" : lightIntent.length ? "light" : null;
+  const intent: DifficultyResult["intent"] = heavyIntent.length ? "heavy" : lightIntent.length || input.quickFix ? "light" : null;
   if (heavyIntent.length) signals.push({ id: "intent", label: `you asked for depth: "${heavyIntent[0]}"`, points: 0, kind: "content" });
   else if (lightIntent.length) signals.push({ id: "intent", label: `you asked for a quick answer: "${lightIntent[0]}"`, points: 0, kind: "content" });
+  else if (input.quickFix) signals.push({ id: "quick_fix", label: "a quick fix of one reported problem (Fix with Runback)", points: 0, kind: "content" });
 
   // A short chat message counts as lighter only when nothing else pointed upward
   // (a short "how do I do this migration?" or "still broken" after a failure is not light work).

@@ -32,6 +32,8 @@ export interface ReviewRow {
   worker_id: string | null;
   created_at: string;
   finished_at: string | null;
+  /** Milestone 19: the model asked for a second opinion ('' = the turn's own model). */
+  reviewer: string;
 }
 
 export function listReviews(db: Db, runId: string): ReviewRow[] {
@@ -62,12 +64,13 @@ export type OpenReview = { row: ReviewRow; created: boolean; diff: TurnDiff } | 
  * - a Team reviewer verdict on this exact diff is stored as a finished review (no call);
  * - otherwise a queued row is created for the worker.
  */
-export function openReview(db: Db, run: RunRow, trigger: ReviewRow["trigger"], opts: { retryFailed: boolean; workerId?: string }): OpenReview {
+export function openReview(db: Db, run: RunRow, trigger: ReviewRow["trigger"], opts: { retryFailed: boolean; workerId?: string; reviewer?: string }): OpenReview {
+  const reviewer = opts.reviewer ?? "";
   if (run.source_kind === "chat") return { none: "Just chat has no project files, so there is nothing to review." };
   const diff = turnDiff(run.baseline, run.workspace);
   if (!diff.changes.length) return { none: "This turn changed no files, so there is nothing to review." };
   return db.transaction((): OpenReview => {
-    const existing = db.prepare(`SELECT * FROM change_reviews WHERE run_id = ? AND diff_hash = ?`).get(run.id, diff.hash) as ReviewRow | undefined;
+    const existing = db.prepare(`SELECT * FROM change_reviews WHERE run_id = ? AND diff_hash = ? AND reviewer = ?`).get(run.id, diff.hash, reviewer) as ReviewRow | undefined;
     if (existing) {
       if (existing.status === "failed" && opts.retryFailed) {
         db.prepare(`UPDATE change_reviews SET status = 'queued', error = NULL, trigger = ?, worker_id = NULL, finished_at = NULL WHERE id = ?`).run(trigger, existing.id);
@@ -77,7 +80,8 @@ export function openReview(db: Db, run: RunRow, trigger: ReviewRow["trigger"], o
     }
     const now = new Date().toISOString();
     const files = JSON.stringify(diff.files);
-    const team = teamReviewVerdict(run.orchestration ? JSON.parse(run.orchestration) : undefined, diff.hash);
+    // The Team reviewer's verdict stands in for the turn's own model only, never for a second opinion.
+    const team = reviewer ? undefined : teamReviewVerdict(run.orchestration ? JSON.parse(run.orchestration) : undefined, diff.hash);
     if (team) {
       const { effective, notes } = effectiveVerdict(team.verdict, { failedChecks: failedCheckLabels(run), truncated: false });
       const info = db
@@ -90,9 +94,9 @@ export function openReview(db: Db, run: RunRow, trigger: ReviewRow["trigger"], o
       return { row: getReview(db, Number(info.lastInsertRowid))!, created: true, diff };
     }
     const info = db
-      .prepare(`INSERT INTO change_reviews (run_id, diff_hash, trigger, source, status, files, worker_id, created_at) VALUES (?, ?, ?, 'judge', ?, ?, ?, ?)`)
-      .run(run.id, diff.hash, trigger, opts.workerId ? "running" : "queued", files, opts.workerId ?? null, now);
-    if (trigger === "after_reply") appendEvent(db, run.id, { type: "change_review_requested", payload: { files: diff.files.length, note: "Read-only: the review never changes any file." } });
+      .prepare(`INSERT INTO change_reviews (run_id, diff_hash, trigger, source, status, files, worker_id, created_at, reviewer) VALUES (?, ?, ?, 'judge', ?, ?, ?, ?, ?)`)
+      .run(run.id, diff.hash, trigger, opts.workerId ? "running" : "queued", files, opts.workerId ?? null, now, reviewer);
+    if (trigger === "after_reply") appendEvent(db, run.id, { type: "change_review_requested", payload: { files: diff.files.length, ...(reviewer ? { reviewer, secondOpinion: true } : {}), note: "Read-only: the review never changes any file." } });
     return { row: getReview(db, Number(info.lastInsertRowid))!, created: true, diff };
   }).immediate();
 }

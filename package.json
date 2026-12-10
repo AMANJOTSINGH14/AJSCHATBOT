@@ -23,7 +23,9 @@
     "e2e": "npm run build:web && tsx src/cli/e2e.ts",
     "hosted:local": "npm run build:web && tsx src/hosted/index.ts --local",
     "ext:build": "node vscode-extension/build.mjs",
-    "ext:test": "tsx vscode-extension/test/runTest.ts"
+    "ext:test": "tsx vscode-extension/test/runTest.ts",
+    "ext:test:packaged": "tsx vscode-extension/test/runPackaged.ts",
+    "ext:package": "node vscode-extension/package.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.17.0",
@@ -41,7 +43,7 @@
     "@types/node": "18.19.130",
     "@types/react": "18.3.27",
     "@types/react-dom": "18.3.7",
-    "@types/vscode": "1.90.0",
+    "@types/vscode": "1.93.0",
     "@vitejs/plugin-react": "4.7.0",
     "@vscode/test-electron": "3.1.0",
     "esbuild": "0.28.2",

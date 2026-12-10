@@ -275,6 +275,9 @@ function escalationTrigger(run: RunRow): EscalationOffer["trigger"] | undefined 
 export function escalationOffer(db: Db, paths: AppPaths, runId: string): EscalationOffer {
   const run = getRun(db, runId);
   if (!run) return { available: false, reason: "Run not found." };
+  // Milestone 19 (VS Code): an alternative isn't a chat turn, and a turn whose alternative you use has that result.
+  if (run.alternative_of) return { available: false, reason: "This is another model's try of a turn: use “Try with…” to try one more model." };
+  if (run.adopted_alt) return { available: false, reason: "You're using another model's version of this turn: send a new message, or try one more model." };
   const trigger = escalationTrigger(run);
   if (!trigger) return { available: false, reason: "Offered only after failed checks, a refusal, the output limit or a failed turn." };
   if (db.prepare(`SELECT 1 FROM chat_turns WHERE previous_id=?`).get(runId)) return { available: false, reason: "A later message exists in this chat." };

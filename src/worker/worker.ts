@@ -6,7 +6,7 @@ import { runTask } from "../core/orchestrator";
 import { connectMcp, type McpToolset } from "../mcp/toolset";
 import { createProvider, type ProviderDeps } from "../core/providers/factory";
 import { credentialValues } from "../env";
-import { findModelWith } from "../connections/catalog";
+import { connectionForModel, findModelWith } from "../connections/catalog";
 import { ConnectionStore } from "../connections/store";
 import { ProviderError } from "../core/types";
 import { DEFAULT_SETTINGS, type RunSettings } from "../core/policy";
@@ -17,9 +17,12 @@ import { HostSandbox } from "../sandbox/host";
 import path from "node:path";
 import { describeBoundary, manifestHash, snapshotWorkspace } from "../core/checkpoints";
 import { SaveFolderError, saveTurnToOutputDir, snapshotSaveFolder } from "../core/outputDir";
-import { fingerprint, takeTurnSnapshot } from "../core/editorSnapshot";
+import { fingerprint, forkTurnSnapshot, takeTurnSnapshot } from "../core/editorSnapshot";
+import { constraintFor, type Constraint } from "../core/constraints";
 import { runProjectChecks, verdictOf, type CheckResult } from "../core/verify";
-import { discardsOf, latestAgentTurn, previousTurn, saveTested } from "../store/editor";
+import { discardsOf, latestAgentTurn, latestBaselineOf, previousTurn, saveTested, snapshotOf } from "../store/editor";
+import { compactChat, editorChats } from "./compaction";
+import { LiveTextWriter } from "../store/liveText";
 import { appPaths } from "../config";
 import { dispatchQueuedMessages } from "../server/chat";
 import { buildQueuedSnapshot, chatState, claimQueuedSnapshot, refreshPendingContext, type SnapshotRow } from "../server/contextService";
@@ -92,6 +95,13 @@ export interface WorkerOptions {
   memoryDisabled?: string;
   /** Milestone 16: which models the memory extractor may use (hosted people: only the models the admin gave them). */
   memoryModelFilter?: (modelId: string) => boolean;
+  /**
+   * Milestone 25: finished VS Code turns that are no longer in use share their unchanged files with
+   * their starting version (src/worker/compaction.ts). Default true; only in a worker that runs VS Code chats.
+   */
+  compactFinishedTurns?: boolean;
+  /** Milestone 25: how long the worker must have been idle before compaction works (default 3000 ms). */
+  compactIdleMs?: number;
 }
 
 export interface WorkerHandle {
@@ -111,7 +121,29 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   const active = new Map<string, { controller: AbortController; done: Promise<void> }>();
   let stopping = false;
 
-  registerWorker(db, id, process.pid);
+  // Milestone 25: in the background, one chat at a time, after a VS Code run ends (and once at start
+  // for older chats): its finished turns that are no longer in use keep one copy of unchanged files.
+  let compaction: Promise<void> = Promise.resolve();
+  const compactionQueued = new Set<string>();
+  // Only once the worker has been idle a moment: measured at 5,000 files, compacting during a turn
+  // slowed its snapshot up to 5x, and starting in the instant between two turns still cost ~20%.
+  let lastBusy = Date.now();
+  const busy = () => active.size > 0 || Date.now() - lastBusy < (opts.compactIdleMs ?? 3000);
+  const compactLater = (runId: string) => {
+    if (opts.editorRuns === false || opts.compactFinishedTurns === false || stopping || compactionQueued.has(runId)) return;
+    compactionQueued.add(runId);
+    compaction = compaction.then(async () => {
+      compactionQueued.delete(runId);
+      if (stopping) return;
+      try {
+        await compactChat(db, runId, { shouldStop: () => stopping, shouldPause: busy, log });
+      } catch (err) {
+        log(`compacting the older turns of ${runId}'s chat failed: ${(err as Error).message}`);
+      }
+    });
+  };
+
+  registerWorker(db, id, process.pid, { editorRuns: opts.editorRuns });
   const recovered = recoverOrphanedRuns(db, id);
   recoverOrphanedReviews(db, id, STALE_AFTER_MS);
   if (recovered.length) log(`re-queued ${recovered.length} orphaned run(s): ${recovered.join(", ")}`);
@@ -197,6 +229,19 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     }
   };
 
+  /**
+   * Milestone 19, second opinion: the model you picked, through its provider's ready connection.
+   * Only that provider may receive anything (asking for it is your consent for this one review).
+   */
+  const providerForReviewer = (run: RunRow, reviewerId: string, emit: (type: string, payload: Record<string, unknown>) => void): ProviderSetup => {
+    const connections = new ConnectionStore(db, opts.dataDir ?? path.dirname(path.dirname(run.run_dir)));
+    const model = findModelWith(connections, reviewerId);
+    if (!model) return { ok: false, kind: "catalog", error: `Model "${reviewerId}" is not in the catalog.` };
+    const conn = connectionForModel(connections, model);
+    if (!conn.available) return { ok: false, kind: "unavailable", model, error: conn.reason };
+    return providerForRun({ ...run, model_id: model.id, provider: model.provider, connection_id: conn.connection?.id ?? null, data_policy: JSON.stringify({ allowedProviders: [model.provider] }) }, emit);
+  };
+
   const judgeFor = (model: ModelInfo, provider: ModelProvider): ModelProvider =>
     opts.judgeFor?.(model, provider) ?? (model.provider === "mock" ? new MockJudge(`${model.id} (mock judge)`) : provider);
 
@@ -213,8 +258,8 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       if (!run) return void db.prepare(`DELETE FROM change_reviews WHERE id=?`).run(claimed.id);
       const diff = turnDiff(run.baseline, run.workspace);
       if (diff.hash !== claimed.diff_hash) return fail("This turn's files changed after the review was requested; request it again.");
-      const setup = providerForRun(run, emit);
-      if (!setup.ok) return fail(`The review can't use this turn's model: ${setup.error}`);
+      const setup = claimed.reviewer ? providerForReviewer(run, claimed.reviewer, emit) : providerForRun(run, emit);
+      if (!setup.ok) return fail(claimed.reviewer ? `The second opinion can't use ${claimed.reviewer}: ${setup.error}` : `The review can't use this turn's model: ${setup.error}`);
       await executeReview(
         {
           db,
@@ -251,7 +296,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     const paths = appPaths(opts.dataDir ?? (root ? path.dirname(path.dirname(root.run_dir)) : process.cwd()));
     let latest: RunRow | undefined;
     try {
-      latest = chatState(db, paths, row.root_id).latest;
+      latest = chatState(db, paths, row.root_id, row.upto_turn_id).latest;
     } catch (err) {
       db.prepare(`UPDATE context_snapshots SET status='failed', error=?, finished_at=? WHERE id=?`).run((err as Error).message, new Date().toISOString(), row.id);
       return;
@@ -296,6 +341,8 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   const executeRun = async (run: RunRow, controller: AbortController) => {
     const emit = (type: string, payload: Record<string, unknown>) => appendEvent(db, run.id, { type, payload });
     let commandRunner: Sandbox = sandbox;
+    // Milestone 18: the reply text while the model writes it (shown live in VS Code).
+    const liveText = new LiveTextWriter(db, run.id);
     try {
       if (run.attempts > maxAttempts) {
         failRun(db, run.id, `Run was interrupted ${run.attempts - 1} times; giving up to avoid a crash loop.`);
@@ -360,7 +407,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         const started = db.prepare(`SELECT 1 FROM run_state WHERE run_id=? UNION SELECT 1 FROM agent_state WHERE run_id=? LIMIT 1`).get(run.id, run.id);
         if (started) {
           db.prepare(`UPDATE runs SET editor_snapshot=? WHERE id=?`).run(JSON.stringify({ skipped: "turn already started" }), run.id);
-        } else if (!takeEditorSnapshot(run, emit)) return;
+        } else if (!(await takeEditorSnapshot(run, emit))) return;
       }
 
       const pricing = setup.pricing;
@@ -433,6 +480,9 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         workspace: run.workspace,
         signal: controller.signal,
         emit,
+        // Only VS Code chats show the text while it's written, so only they ask providers to stream
+        // (other runs keep exactly the requests they always sent).
+        onTextDelta: run.editor_folder ? (requestId, delta) => liveText.push(requestId, delta) : undefined,
         journalFor: (scope) => new SqliteJournal(db, run.id, scope),
         approvalsFor: (scope) => new DbApprovalGate(db, run.id, scope),
         state: {
@@ -497,6 +547,10 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         if (decision.publish) saveToOutputDir(db, run, outcome.status, emit, decision.reviewId);
         else holdSave(db, run, decision.reason, decision.reviewId, emit);
       }
+      // Milestone 24: a new project started from the website: the same save, into the chat's folder on this computer.
+      // (Read fresh: the snapshot was recorded after this run was claimed.)
+      const fresh = run.editor_folder ? getRun(db, run.id) ?? run : run;
+      if (savesToEditorFolder(fresh) && outcome.status !== "paused") saveToEditorFolder(fresh, outcome.status, emit);
       // Summary, review and tie-breaker calls count in the turn's totals (calls, tokens, cost).
       const reviews = reviewUsage(db, run.id);
       const tieBreak = tieBreakUsageOf(getRun(db, run.id) ?? run);
@@ -534,9 +588,11 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       const emitFailed = (type: string, payload: Record<string, unknown>) => appendEvent(db, run.id, { type, payload });
       if (run.output_dir && run.review_before_save) holdSave(db, run, "The reply stopped with an error before its changes could be reviewed. Nothing was saved to your folder.", undefined, emitFailed);
       else if (run.output_dir) saveToOutputDir(db, run, "failed", emitFailed);
+      else if (run.editor_folder && savesToEditorFolder(getRun(db, run.id) ?? run)) saveToEditorFolder(getRun(db, run.id) ?? run, "failed", emitFailed);
       failRun(db, run.id, `Worker error: ${(err as Error).message}`);
       log(`run ${run.id} crashed: ${(err as Error).stack}`);
     } finally {
+      liveText.close();
       if (commandRunner !== sandbox) await commandRunner.dispose?.().catch(() => undefined);
     }
   };
@@ -546,29 +602,52 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     settings.commands === "computer" ? new HostSandbox() : settings.commands === "docker" ? new DockerSessionSandbox(runId) : sandbox; // one per reply: its background programs stop with it
 
   /** Milestone 17: the turn's frozen snapshot of the live folder. False = the run was paused (folder unusable). */
-  const takeEditorSnapshot = (run: RunRow, emit: (type: string, payload: Record<string, unknown>) => void, carry = true): boolean => {
+  const takeEditorSnapshot = async (run: RunRow, emit: (type: string, payload: Record<string, unknown>) => void, carry = true): Promise<boolean> => {
     const folder = run.editor_folder!;
     const exclude = [pathsFor(run).dataDir];
-    emit("editor_snapshot_started", { folder, note: "Copying your saved files for this turn." });
+    emit("editor_snapshot_started", { folder, note: run.alternative_of ? "Preparing the files the turn started with (your folder isn't read)." : "Copying your saved files for this turn." });
     try {
-      const prevAgent = carry ? (() => {
+      const prevAgent = carry && !run.alternative_of ? (() => {
         const prev = previousTurn(db, run.id);
         return prev ? latestAgentTurn(db, prev.id) : null;
       })() : null;
-      const result = takeTurnSnapshot({
-        folder,
-        baseline: run.baseline,
-        workspace: run.workspace,
-        previous: prevAgent ? { runId: prevAgent.id, baseline: prevAgent.baseline, workspace: prevAgent.workspace } : undefined,
-        discarded: prevAgent ? discardsOf(db, prevAgent.id) : undefined,
-        exclude,
-      });
+      // Milestone 19: an alternative of a turn starts from exactly that turn's starting files.
+      const original = run.alternative_of ? getRun(db, run.alternative_of) : undefined;
+      const originalSnap = original ? snapshotOf(original) : null;
+      if (run.alternative_of && (!original || !originalSnap?.at)) throw new Error("The turn this alternative starts from has no snapshot.");
+      // Milestone 20: an earlier unapplied change is never carried into a file this turn may not change.
+      const ledger: Constraint[] = run.constraints ? JSON.parse(run.constraints) : [];
+      const protectedBy = (rel: string): string | null => {
+        const c = constraintFor(ledger, rel);
+        if (!c) return null;
+        return c.source === "lock" ? "it is locked for the agent (unlock it to continue from that change)" : `it is protected by the rule ${c.id} ("${c.text}")`;
+      };
+      const result = original && originalSnap
+        ? await forkTurnSnapshot({
+            original: { runId: original.id, baseline: original.baseline, snapshot: originalSnap },
+            carriedFrom: originalSnap.fromRunId ? getRun(db, originalSnap.fromRunId)?.workspace : undefined,
+            baseline: run.baseline,
+            workspace: run.workspace,
+            protectedBy,
+          })
+        : await takeTurnSnapshot({
+            folder,
+            baseline: run.baseline,
+            workspace: run.workspace,
+            previous: prevAgent ? { runId: prevAgent.id, baseline: prevAgent.baseline, workspace: prevAgent.workspace } : undefined,
+            discarded: prevAgent ? discardsOf(db, prevAgent.id) : undefined,
+            exclude,
+            linkFrom: latestBaselineOf(db, folder, run.id) ?? undefined,
+            protectedBy,
+          });
       db.prepare(`UPDATE runs SET editor_snapshot=? WHERE id=?`).run(JSON.stringify(result), run.id);
       emit("editor_snapshot", {
         ...result,
-        note: `This turn starts from your saved files (${result.files} file${result.files === 1 ? "" : "s"}, ${(result.ms / 1000).toFixed(1)} s).` +
+        note: (result.forkOf
+          ? `This alternative starts from exactly the same files as the turn it is an alternative of (${result.files} file${result.files === 1 ? "" : "s"}, ${(result.ms / 1000).toFixed(1)} s).`
+          : `This turn starts from your saved files (${result.files} file${result.files === 1 ? "" : "s"}${result.linked ? `, ${result.copied} copied, ${result.linked} unchanged since the last snapshot` : ""}, ${(result.ms / 1000).toFixed(1)} s).`) +
           (result.carried.length ? ` Continued the agent's unapplied changes to ${result.carried.join(", ")}.` : "") +
-          (result.dropped.length ? ` Not continued (you changed them): ${result.dropped.map((d) => d.path).join(", ")}.` : ""),
+          (result.dropped.length ? ` Not continued: ${result.dropped.map((d) => `${d.path} (${d.reason})`).join("; ")}.` : ""),
       });
       return true;
     } catch (err) {
@@ -612,7 +691,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   const executeCheckOnly = async (run: RunRow, controller: AbortController, emit: (type: string, payload: Record<string, unknown>) => void) => {
     const sb = await sandbox.status();
     emit("worker_claimed", { workerId: id, attempt: run.attempts, sandbox: { available: sb.available, detail: sb.detail } });
-    if (!takeEditorSnapshot(run, emit, false)) return;
+    if (!(await takeEditorSnapshot(run, emit, false))) return;
     const settings: RunSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(run.settings) };
     emit("verification_started", { label: "your saved files" });
     // You asked for this check run yourself, so with "this computer" it runs on this computer.
@@ -659,7 +738,12 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       log(`claimed ${run.id} (attempt ${run.attempts})`);
       const controller = new AbortController();
       if (run.cancel_requested) controller.abort("cancel");
-      const done = executeRun(run, controller).finally(() => active.delete(run.id));
+      lastBusy = Date.now();
+      const done = executeRun(run, controller).finally(() => {
+        active.delete(run.id);
+        lastBusy = Date.now();
+        if (run.editor_folder) compactLater(run.id);
+      });
       active.set(run.id, { controller, done });
     }
   };
@@ -691,6 +775,11 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     }
   }, HEARTBEAT_MS);
   tick();
+  try {
+    for (const chat of editorChats(db)) compactLater(chat);
+  } catch (err) {
+    log(`listing VS Code chats to compact failed: ${(err as Error).message}`);
+  }
 
   return {
     id,
@@ -701,10 +790,31 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       for (const { controller } of [...active.values(), ...activeReviews.values()]) controller.abort(SHUTDOWN);
       await Promise.all([...active.values(), ...activeReviews.values()].map((a) => a.done));
       await contextRun;
+      await compaction; // it stops between files
       clearInterval(heartbeatTimer);
       markWorkerStopped(db, id);
     },
   };
+}
+
+/** Milestone 24: a VS Code chat of a new project from the website (not another model's try of a turn: you choose those). */
+function savesToEditorFolder(run: RunRow): boolean {
+  if (!run.editor_folder || run.alternative_of || !run.editor_snapshot) return false;
+  try {
+    return (JSON.parse(run.settings) as { saveToFolder?: boolean }).saveToFolder === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Each finished turn of such a chat goes into its folder on this computer; files changed there since the turn started are kept (conflicts). */
+function saveToEditorFolder(run: RunRow, status: string, emit: (type: string, payload: Record<string, unknown>) => void): void {
+  try {
+    const r = saveTurnToOutputDir(run.baseline, run.workspace, run.editor_folder!);
+    emit("saved_to_folder", { ...r, status });
+  } catch (err) {
+    emit("save_to_folder_failed", { outputDir: run.editor_folder, error: (err as Error).message, effect: "The turn's files are still in Runback's copy: review and apply them in VS Code." });
+  }
 }
 
 function saveToOutputDir(db: Db, run: RunRow, status: string, emit: (type: string, payload: Record<string, unknown>) => void, reviewId?: number): void {

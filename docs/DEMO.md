@@ -53,7 +53,7 @@ npm run e2e      # starts the real launcher with an empty data folder and no key
 |---|---|---|
 | Mock · fix failing test (sandbox) | `buggy-calculator` | `npm test` fails in Docker → patch → passes |
 | Mock · actions needing approval | `hello-service` with *Ask me before every file change* | approval cards; deny them and the copy stays identical |
-| Mock · slow 8-step run | Empty folder (choose any new folder to save it in) | type `rs` in the launcher to kill -9 the worker mid-run; it resumes with no duplicate edits |
+| Mock · slow 8-step run | Code → Folder → **New folder…** (any new name) | type `rs` in the launcher to kill -9 the worker mid-run; it resumes with no duplicate edits |
 | Mock · team | `inventory-service`, task: *Add a restock(inventory, name, quantity) function in src/inventory.js that increases stock and throws on non-positive quantities, and update report() in src/report.js to append ' (restocked N)' for restocked items. Keep existing behaviour unchanged.* | planner → coder ∥ test writer → checks catch a bug → the reviewer wrongly approves → checks win → one repair |
 | Mock · look up the reference docs (MCP) | any, with *Allow the read-only docs server (MCP)* | read-only MCP tools, audited like built-in tools |
 | `npm run eval` then **Benchmarks** | none | hidden-grader results; harness (deterministic) vs model (measured) |
