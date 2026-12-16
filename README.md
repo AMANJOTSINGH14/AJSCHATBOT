@@ -247,7 +247,79 @@ Full walkthrough: [docs/DEMO.md](docs/DEMO.md). For a terminal-only check of the
 ## Architecture
 
 The Express server prepares a working copy and queues the run in SQLite. A separate **background worker** claims it and drives the agent loop, so closing the browser (or even killing the worker) never loses a run. The browser reads progress, approvals and results through the API.
+updated architecture
+```mermaid
+flowchart TD
 
+subgraph group_web_interface["Web and editor interface"]
+  node_web_app["Web app<br/>[App.tsx]"]
+  node_vscode_ext["VS Code extension<br/>[controller.ts]"]
+end
+
+subgraph group_agent_runtime["Agent runtime and routing"]
+  node_worker["Background worker<br/>[worker.ts]"]
+  node_orchestrator["Orchestrator harness<br/>[orchestrator.ts]"]
+  node_router["Model router<br/>[router.ts]"]
+  node_context_manager["Context manager<br/>[contextManager.ts]"]
+  node_policy["Permission policy<br/>[policy.ts]"]
+  node_constraints["Stored constraints<br/>[constraints.ts]"]
+  node_workspace["Workspace copy<br/>[workspace.ts]"]
+  node_disclosure["Disclosure gate<br/>[disclosure.ts]"]
+end
+
+subgraph group_models_connections["Models and connections"]
+  node_models_core["Model catalog core<br/>[models.ts]"]
+  node_catalog["Connection catalog<br/>[catalog.ts]"]
+  node_connection_store["Connection store<br/>[store.ts]"]
+  node_providers_oauth["Providers and OAuth<br/>[oauth.ts]"]
+end
+
+subgraph group_server_storage["Server and storage"]
+  node_server_app["HTTP server<br/>[app.ts]"]
+  node_chat_service["Chat service<br/>[chat.ts]"]
+  node_context_service["Context service<br/>[contextService.ts]"]
+  node_db_store[("SQLite database<br/>[db.ts]")]
+  node_reviews_store["Reviews store<br/>[reviews.ts]"]
+  node_routing_store["Routing store<br/>[routing.ts]"]
+end
+
+subgraph group_execution_linking["Execution, review and linking"]
+  node_sandbox_docker["Docker sandbox<br/>[docker.ts]"]
+  node_change_review["Verify and review<br/>[changeReview.ts]"]
+  node_mcp_toolset["MCP toolset<br/>[toolset.ts]"]
+  node_hosted_service["Hosted service<br/>[service.ts]"]
+  node_link_client["Linked computer client<br/>[client.ts]"]
+end
+
+node_user(("User"))
+
+node_user -.->|"starts chat"| node_web_app
+node_user -.->|"starts editor chat"| node_vscode_ext
+node_web_app -->|"calls API"| node_server_app
+node_vscode_ext -.->|"calls API"| node_server_app
+node_server_app -->|"routes to"| node_chat_service
+node_server_app -->|"routes to"| node_router
+node_server_app -->|"imports"| node_workspace
+node_server_app -->|"routes to"| node_context_service
+node_server_app -->|"delegates to"| node_sandbox_docker
+node_server_app -->|"provides tools"| node_mcp_toolset
+node_chat_service -->|"chooses model"| node_router
+node_chat_service -->|"resolves connections"| node_catalog
+node_chat_service -->|"applies constraints"| node_constraints
+node_chat_service -->|"reads preferences"| node_routing_store
+node_chat_service -->|"uses context"| node_context_service
+node_context_service -->|"delegates to"| node_context_manager
+node_context_service -->|"resolves models"| node_catalog
+node_context_service -->|"reads summaries"| node_db_store
+node_worker -->|"runs harness"| node_orchestrator
+node_worker -->|"gates calls"| node_disclosure
+node_worker -->|"resolves models"| node_catalog
+node_worker -->|"reads secrets"| node_connection_store
+node_worker -->|"runs commands"| node_sandbox_docker
+node_worker -->|"adds tools"| node_mcp_toolset
+node_router -->|"reads catalog"| node_models_core
+```
+old architecture
 ```mermaid
 flowchart LR
     subgraph client ["Client"]
